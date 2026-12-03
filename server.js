@@ -9887,6 +9887,25 @@ app.get("/api/federation/outbox", requireFederationApiKey, async (req, res) => {
   }
 });
 
+let cachedPublicCsrfJsBody = null;
+function readPublicCsrfJsBody() {
+  if (cachedPublicCsrfJsBody == null) {
+    cachedPublicCsrfJsBody = fs.readFileSync(path.join(__dirname, "public", "csrf.js"), "utf8");
+  }
+  return cachedPublicCsrfJsBody;
+}
+
+/** Logged-in users get a private, no-store script with the synchronizer token inlined (cookie alone is unreliable behind some HTTPS/proxy setups). */
+app.get("/csrf.js", (req, res, next) => {
+  if (!req.session || !req.session.user) return next();
+  ensureSessionCsrfToken(req);
+  const token = req.session.csrfToken || "";
+  res.setHeader("Cache-Control", "private, no-store");
+  res.type("application/javascript");
+  const prefix = `window.__ELENKO_CSRF_TOKEN__=${JSON.stringify(token)};\n`;
+  res.send(prefix + readPublicCsrfJsBody());
+});
+
 app.use(express.static(path.join(__dirname, "public")));
 app.use(requireAuth);
 

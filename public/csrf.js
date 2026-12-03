@@ -1,6 +1,9 @@
-/** Injects X-CSRF-Token on same-origin mutating fetch calls (token from meta or elenko-csrf cookie). */
+/** Injects X-CSRF-Token on same-origin mutating fetch calls (token from /csrf.js bootstrap, meta, or elenko-csrf cookie). */
 (function () {
   function readCsrfToken() {
+    if (typeof window.__ELENKO_CSRF_TOKEN__ === "string" && window.__ELENKO_CSRF_TOKEN__) {
+      return window.__ELENKO_CSRF_TOKEN__;
+    }
     var meta = document.querySelector('meta[name="elenko-csrf-token"]');
     if (meta) {
       var c = meta.getAttribute("content");
