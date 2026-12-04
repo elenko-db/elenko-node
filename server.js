@@ -22054,7 +22054,85 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
         upBlock.style.display = 'block';
       }
     }
-    function openKeyCreateUrl(credentialField) {
+    var apiFormDirty = false;
+    function markApiFormDirty() {
+      apiFormDirty = true;
+    }
+    function collectApiFormPayload() {
+      return {
+        name: (document.getElementById('name').value || '').trim(),
+        description: (document.getElementById('description').value || '').trim(),
+        url: (document.getElementById('url').value || '').trim(),
+        method: document.getElementById('method').value || 'GET',
+        apiAuthType: (document.getElementById('apiAuthType').value || 'none').trim(),
+        apiKeyRef: (document.getElementById('apiKeyRef').value || '').trim(),
+        apiUserRef: (document.getElementById('apiUserRef').value || '').trim(),
+        apiPasswordRef: (document.getElementById('apiPasswordRef').value || '').trim(),
+        getQueryFromEntry: !!(document.getElementById('getQueryFromEntry') && document.getElementById('getQueryFromEntry').checked),
+        responseTarget: document.getElementById('responseTarget').value || 'update',
+        template: (document.getElementById('template').value || '').trim(),
+        responseField: (document.getElementById('responseField').value || '').trim(),
+        responseStart: (document.getElementById('responseStart').value || ''),
+        responseEnd: (document.getElementById('responseEnd').value || ''),
+        apiExtraHeaders: (document.getElementById('apiExtraHeaders').value || '')
+      };
+    }
+    async function saveApiForm(stayOnPage) {
+      var msgEl = document.getElementById('msg');
+      var payload = collectApiFormPayload();
+      if (!payload.name) {
+        if (msgEl) { msgEl.textContent = 'Name is required.'; msgEl.className = 'msg err'; }
+        return false;
+      }
+      var currentFormId = (document.getElementById('apiId').value || '').trim();
+      var urlApi = currentFormId ? '/api/apis/' + encodeURIComponent(currentFormId) : '/api/apis';
+      var methodHttp = currentFormId ? 'PUT' : 'POST';
+      try {
+        var r = await fetch(urlApi, { method: methodHttp, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        var data = await r.json();
+        if (!r.ok) {
+          if (msgEl) { msgEl.textContent = data.error || 'Failed'; msgEl.className = 'msg err'; }
+          return false;
+        }
+        if (!currentFormId && data.id) {
+          document.getElementById('apiId').value = data.id;
+          currentFormId = data.id;
+          var revEl = document.getElementById('rev');
+          if (!revEl) {
+            revEl = document.createElement('input');
+            revEl.type = 'hidden';
+            revEl.id = 'rev';
+            form.appendChild(revEl);
+          }
+          revEl.value = data.rev || '';
+          if (stayOnPage && window.history && window.history.replaceState) {
+            var search = window.location.search || '';
+            window.history.replaceState(null, '', '/apis/' + encodeURIComponent(data.id) + '/edit' + search);
+          }
+        } else if (data.rev) {
+          var revInput = document.getElementById('rev');
+          if (revInput) revInput.value = data.rev;
+        }
+        apiFormDirty = false;
+        if (stayOnPage) {
+          if (msgEl) { msgEl.textContent = 'Saved.'; msgEl.className = 'msg ok'; }
+        } else {
+          if (msgEl) { msgEl.textContent = currentFormId ? 'Saved.' : 'Created.'; msgEl.className = 'msg ok'; }
+          setTimeout(function() { window.location.href = '/apis'; }, currentFormId ? 600 : 800);
+        }
+        return true;
+      } catch (err) {
+        if (msgEl) { msgEl.textContent = err.message || 'Request failed'; msgEl.className = 'msg err'; }
+        return false;
+      }
+    }
+    async function openKeyCreateUrl(credentialField) {
+      if (apiFormDirty) {
+        var proceed = confirm('This REST API has unsaved changes. Save now and open the secret document?\\n\\nPress OK to save and continue, or Cancel to stay on this page.');
+        if (!proceed) return;
+        var saved = await saveApiForm(true);
+        if (!saved) return;
+      }
       var name = (document.getElementById('name').value || '').trim();
       var refEl = credentialField === 'apiUserRef' ? document.getElementById('apiUserRef')
         : credentialField === 'apiPasswordRef' ? document.getElementById('apiPasswordRef')
@@ -22066,13 +22144,22 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
       q.set('credentialField', credentialField);
       if (docId) q.set('apiKeyDocId', docId);
       if (name) q.set('defaultName', name);
-      window.location.href = '/apis/keys/create?' + q.toString();
+      if (docId) {
+        window.location.href = '/apis/keys/' + encodeURIComponent(docId) + '/edit?' + q.toString();
+      } else {
+        window.location.href = '/apis/keys/create?' + q.toString();
+      }
     }
     var form = document.getElementById('api-form');
     var formId = document.getElementById('apiId').value;
     syncApiKeyRefFromName();
     syncUserPassRefsFromName();
     updateAuthUi();
+    if (form) {
+      form.addEventListener('input', markApiFormDirty);
+      form.addEventListener('change', markApiFormDirty);
+    }
+    apiFormDirty = false;
     var apiKeyRefEl = document.getElementById('apiKeyRef');
     if (apiKeyRefEl) {
       apiKeyRefEl.addEventListener('input', function() {
@@ -22120,36 +22207,7 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
     }
     form.onsubmit = async function(e) {
       e.preventDefault();
-      var msgEl = document.getElementById('msg');
-      var name = (document.getElementById('name').value || '').trim();
-      var description = (document.getElementById('description').value || '').trim();
-      var url = (document.getElementById('url').value || '').trim();
-      var method = document.getElementById('method').value || 'GET';
-      var apiAuthType = (document.getElementById('apiAuthType').value || 'none').trim();
-      var apiKeyRef = (document.getElementById('apiKeyRef').value || '').trim();
-      var apiUserRef = (document.getElementById('apiUserRef').value || '').trim();
-      var apiPasswordRef = (document.getElementById('apiPasswordRef').value || '').trim();
-      var getQueryFromEntry = !!(document.getElementById('getQueryFromEntry') && document.getElementById('getQueryFromEntry').checked);
-      var responseTarget = document.getElementById('responseTarget').value || 'update';
-      var template = (document.getElementById('template').value || '').trim();
-      var responseField = (document.getElementById('responseField').value || '').trim();
-      var responseStart = (document.getElementById('responseStart').value || '');
-      var responseEnd = (document.getElementById('responseEnd').value || '');
-      var apiExtraHeaders = (document.getElementById('apiExtraHeaders').value || '');
-      var urlApi = formId ? '/api/apis/' + encodeURIComponent(formId) : '/api/apis';
-      var methodHttp = formId ? 'PUT' : 'POST';
-      var body = { name: name, description: description, url: url, method: method, apiAuthType: apiAuthType, template: template, responseField: responseField, responseStart: responseStart, responseEnd: responseEnd, apiKeyRef: apiKeyRef, apiUserRef: apiUserRef, apiPasswordRef: apiPasswordRef, getQueryFromEntry: getQueryFromEntry, responseTarget: responseTarget, apiExtraHeaders: apiExtraHeaders };
-      try {
-        var r = await fetch(urlApi, { method: methodHttp, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-        var data = await r.json();
-        if (!r.ok) { msgEl.textContent = data.error || 'Failed'; msgEl.className = 'msg err'; return; }
-        msgEl.textContent = formId ? 'Saved.' : 'Created.';
-        msgEl.className = 'msg ok';
-        setTimeout(function() { window.location.href = '/apis'; }, formId ? 600 : 800);
-      } catch (err) {
-        msgEl.textContent = err.message || 'Request failed';
-        msgEl.className = 'msg err';
-      }
+      await saveApiForm(false);
     };
   </script>
 </body>
@@ -26790,6 +26848,7 @@ function renderConfigExportImportPage(profiles, appUi) {
     </div>
     <div class="section">
       <button type="button" id="import-btn" class="btn btn-primary">Import</button>
+      <div id="import-msg" class="msg" style="display:none;"></div>
     </div>
   </div>
 
@@ -26821,6 +26880,7 @@ function renderConfigExportImportPage(profiles, appUi) {
       var importFile = document.getElementById('import-file');
       var importBackup = document.getElementById('import-backup');
       var importBtn = document.getElementById('import-btn');
+      var importMsgEl = document.getElementById('import-msg');
       var restoreSelect = document.getElementById('restore-select');
       var restoreBtn = document.getElementById('restore-btn');
       var msgEl = document.getElementById('msg');
@@ -26853,6 +26913,7 @@ function renderConfigExportImportPage(profiles, appUi) {
         importSection.style.display = isExport ? 'none' : 'block';
         setExportScopeVisibility();
         msgEl.style.display = 'none';
+        if (importMsgEl) importMsgEl.style.display = 'none';
       }
       function setExportScopeVisibility() {
         var scopeVal = exportScope ? exportScope.value : 'profile';
@@ -26952,11 +27013,13 @@ function renderConfigExportImportPage(profiles, appUi) {
 
       if (importBtn) importBtn.addEventListener('click', async function() {
         msgEl.style.display = 'none';
+        if (!importMsgEl) return;
+        importMsgEl.style.display = 'none';
         var file = importFile && importFile.files[0];
         if (!file) {
-          msgEl.textContent = 'Select an export file to import.';
-          msgEl.className = 'msg err';
-          msgEl.style.display = 'block';
+          importMsgEl.textContent = 'Select an export file to import.';
+          importMsgEl.className = 'msg err';
+          importMsgEl.style.display = 'block';
           return;
         }
         try {
@@ -26964,9 +27027,9 @@ function renderConfigExportImportPage(profiles, appUi) {
             var backupR = await fetch('/api/config-backup', { method: 'POST' });
             var backupData = await backupR.json();
             if (!backupR.ok) {
-              msgEl.textContent = 'Backup failed: ' + (backupData.error || backupR.statusText);
-              msgEl.className = 'msg err';
-              msgEl.style.display = 'block';
+              importMsgEl.textContent = 'Backup failed: ' + (backupData.error || backupR.statusText);
+              importMsgEl.className = 'msg err';
+              importMsgEl.style.display = 'block';
               return;
             }
           }
@@ -26984,25 +27047,25 @@ function renderConfigExportImportPage(profiles, appUi) {
           });
           var result = await r.json();
           if (!r.ok) {
-            msgEl.textContent = result.error || 'Import failed';
-            msgEl.className = 'msg err';
-            msgEl.style.display = 'block';
+            importMsgEl.textContent = result.error || 'Import failed';
+            importMsgEl.className = 'msg err';
+            importMsgEl.style.display = 'block';
             return;
           }
           if (result.errors && result.errors.length) {
-            msgEl.textContent = 'Imported ' + result.importedDb + ' main doc(s), ' + result.importedConfig + ' config doc(s). Some errors: ' + result.errors.slice(0, 3).map(function(e) { return e.id + ': ' + e.message; }).join('; ');
-            msgEl.className = 'msg err';
+            importMsgEl.textContent = 'Imported ' + result.importedDb + ' main doc(s), ' + result.importedConfig + ' config doc(s). Some errors: ' + result.errors.slice(0, 3).map(function(e) { return e.id + ': ' + e.message; }).join('; ');
+            importMsgEl.className = 'msg err';
           } else {
-            msgEl.textContent = 'Imported ' + result.importedDb + ' main document(s), ' + result.importedConfig + ' config document(s).';
-            msgEl.className = 'msg ok';
+            importMsgEl.textContent = 'Imported ' + result.importedDb + ' main document(s), ' + result.importedConfig + ' config document(s).';
+            importMsgEl.className = 'msg ok';
           }
-          msgEl.style.display = 'block';
+          importMsgEl.style.display = 'block';
           importFile.value = '';
           if (restoreSelect) loadRestoreList();
         } catch (err) {
-          msgEl.textContent = (err.message || 'Import failed') + (err.message && err.message.indexOf('JSON') !== -1 ? ' Make sure the file is a valid export JSON.' : '');
-          msgEl.className = 'msg err';
-          msgEl.style.display = 'block';
+          importMsgEl.textContent = (err.message || 'Import failed') + (err.message && err.message.indexOf('JSON') !== -1 ? ' Make sure the file is a valid export JSON.' : '');
+          importMsgEl.className = 'msg err';
+          importMsgEl.style.display = 'block';
         }
       });
 
