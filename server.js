@@ -5647,6 +5647,35 @@ function profileHasStartIcon(profileDoc) {
   return !!(fn && profileDoc._attachments && profileDoc._attachments[fn]);
 }
 
+/** Cache-bust query for icon URLs (attachment digest when available, else profile _rev). */
+function startIconCacheBustToken(docRev, attachmentStub) {
+  const digest =
+    attachmentStub && typeof attachmentStub.digest === "string"
+      ? attachmentStub.digest.replace(/^md5-/, "")
+      : "";
+  const token = digest || (docRev != null ? String(docRev) : "");
+  return token ? `?t=${encodeURIComponent(token)}` : "";
+}
+
+function profileStartIconUrl(profileDoc) {
+  const id = profileDoc && profileDoc._id ? profileDoc._id : "";
+  const fn =
+    profileDoc && typeof profileDoc.startIconFile === "string" ? profileDoc.startIconFile.trim() : "";
+  const stub =
+    fn && profileDoc._attachments && profileDoc._attachments[fn]
+      ? profileDoc._attachments[fn]
+      : null;
+  return (
+    `/api/profiles/${encodeURIComponent(id)}/start-icon` +
+    startIconCacheBustToken(profileDoc && profileDoc._rev, stub)
+  );
+}
+
+function groupStartIconUrl(groupId, attachmentStub) {
+  const base = `/api/app-config/start-group-icon/${encodeURIComponent(groupId)}`;
+  return base + startIconCacheBustToken(null, attachmentStub);
+}
+
 function resolveProfileStartIconColor(profileDoc) {
   const name = profileDoc.name || profileDoc._id;
   const stored =
@@ -5989,7 +6018,7 @@ function startPageProfileTooltip(profileDoc) {
 function renderStartPageDbIconInner(profileDoc, listColor) {
   const color = escapeHtml(listColor);
   if (profileHasStartIcon(profileDoc)) {
-    const url = `/api/profiles/${encodeURIComponent(profileDoc._id)}/start-icon`;
+    const url = profileStartIconUrl(profileDoc);
     return (
       `<span class="start-db-icon start-db-icon--has-image" style="--start-icon-color:${color}" aria-hidden="true">` +
       `<img src="${url}" alt="" loading="lazy" decoding="async"></span>`
@@ -6002,10 +6031,14 @@ function renderStartPageGroupIconInner(section, appConfigAttachments) {
   const listColor = escapeHtml(section.listColor || hashColorFromName(section.label));
   const label = escapeHtml(section.label);
   const iconFile = section.iconFile && String(section.iconFile).trim();
-  const hasImage = !!(iconFile && appConfigAttachments && appConfigAttachments[iconFile]);
+  const attStub =
+    iconFile && appConfigAttachments && appConfigAttachments[iconFile]
+      ? appConfigAttachments[iconFile]
+      : null;
+  const hasImage = !!(iconFile && attStub);
   const gid = escapeHtml(section.id);
   if (hasImage) {
-    const url = `/api/app-config/start-group-icon/${encodeURIComponent(section.id)}`;
+    const url = groupStartIconUrl(section.id, attStub);
     return (
       `<span class="start-group-icon start-group-icon--has-image" style="--start-icon-color:${listColor}">` +
       `<img class="start-group-photo" src="${url}" alt="" loading="lazy" decoding="async">` +
@@ -10253,7 +10286,8 @@ app.get("/api/profiles/:id/start-icon", requireAuth, async (req, res) => {
     const stub = doc._attachments[fn];
     const buf = await bufferFromAttachmentGet(await db.attachment.get(id, fn));
     res.set("Content-Type", stub.content_type || "image/webp");
-    res.set("Cache-Control", "private, max-age=300");
+    if (stub.digest) res.set("ETag", `"${stub.digest}"`);
+    res.set("Cache-Control", "private, max-age=86400");
     res.send(buf);
   } catch (err) {
     if (err?.statusCode === 404) return res.status(404).end();
@@ -10282,7 +10316,7 @@ app.post(
         PROFILE_START_ICON_MAX_EDGE
       );
       const oldFn = typeof doc.startIconFile === "string" ? doc.startIconFile.trim() : "";
-      if (oldFn && oldFn !== processed.filename && doc._attachments && doc._attachments[oldFn]) {
+      if (oldFn && doc._attachments && doc._attachments[oldFn]) {
         await db.attachment.destroy(id, oldFn, { rev: doc._rev });
         doc._rev = (await db.get(id))._rev;
       }
@@ -10346,7 +10380,8 @@ app.get("/api/app-config/start-group-icon/:groupId", requireAuth, async (req, re
     const stub = appDoc._attachments[fn];
     const buf = await bufferFromAttachmentGet(await configDb.attachment.get(appDoc._id, fn));
     res.set("Content-Type", stub.content_type || "image/webp");
-    res.set("Cache-Control", "private, max-age=300");
+    if (stub.digest) res.set("ETag", `"${stub.digest}"`);
+    res.set("Cache-Control", "private, max-age=86400");
     res.send(buf);
   } catch (err) {
     if (err?.statusCode === 404) return res.status(404).end();
