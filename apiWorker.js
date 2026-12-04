@@ -366,6 +366,50 @@ const DEFAULT_HTTP_USER_AGENT = String(
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 ).trim();
 
+const API_EXTRA_HEADER_BLOCKLIST = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+  "cookie",
+]);
+
+/** Parse multiline "Header-Name: value" text or a plain object into outbound fetch headers. */
+function normalizeApiExtraHeaders(raw) {
+  const out = {};
+  if (raw == null) return out;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      const name = String(k).trim();
+      if (!name) continue;
+      out[name] = v != null ? String(v) : "";
+    }
+    return filterApiExtraHeaders(out);
+  }
+  const text = typeof raw === "string" ? raw : "";
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = line.indexOf(":");
+    if (idx < 0) continue;
+    const name = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim();
+    if (!name) continue;
+    out[name] = value;
+  }
+  return filterApiExtraHeaders(out);
+}
+
+function filterApiExtraHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const lower = String(k).trim().toLowerCase();
+    if (!lower || API_EXTRA_HEADER_BLOCKLIST.has(lower)) continue;
+    out[String(k).trim()] = String(v);
+  }
+  return out;
+}
+
 function buildOutboundFetchHeaders(method, bodyPayload, extra, finalUrl) {
   const isGetLike = method === "GET" && (bodyPayload == null || bodyPayload === "");
   const headers = {};
@@ -594,8 +638,18 @@ async function fetchWithFritzSessionAuth(finalUrl, method, bodyPayload, apiUsern
   return fetch(finalUrl, { method, headers, body: bodyPayload });
 }
 
-async function fetchWithElenkoAuth(finalUrl, method, bodyPayload, authType, apiKey, apiUsername, apiPassword) {
-  const baseHeaders = buildOutboundFetchHeaders(method, bodyPayload, null, finalUrl);
+async function fetchWithElenkoAuth(
+  finalUrl,
+  method,
+  bodyPayload,
+  authType,
+  apiKey,
+  apiUsername,
+  apiPassword,
+  extraHeaders
+) {
+  const custom = normalizeApiExtraHeaders(extraHeaders);
+  const baseHeaders = buildOutboundFetchHeaders(method, bodyPayload, custom, finalUrl);
   const merge = (extra) => Object.assign({}, baseHeaders, extra);
 
   if (authType === "bearer" && apiKey && String(apiKey).trim()) {
@@ -741,7 +795,22 @@ if (parentPort) parentPort.on("message", (msg) => {
   }
   (async () => {
     try {
-      const res = await fetchWithElenkoAuth(finalUrl, method, bodyPayload, authType, apiKey, apiUsername, apiPassword);
+      const extraHeaders =
+        apiDoc && apiDoc.extraHeaders != null
+          ? apiDoc.extraHeaders
+          : apiDoc && apiDoc.apiExtraHeaders != null
+            ? apiDoc.apiExtraHeaders
+            : null;
+      const res = await fetchWithElenkoAuth(
+        finalUrl,
+        method,
+        bodyPayload,
+        authType,
+        apiKey,
+        apiUsername,
+        apiPassword,
+        extraHeaders
+      );
       const text = await res.text();
       let body = text;
       try {
@@ -786,6 +855,7 @@ if (parentPort) parentPort.on("message", (msg) => {
 
 module.exports = {
   applyTemplate,
+  normalizeApiExtraHeaders,
   buildApiRequestTarget,
   expandRepeatBlocks,
   parseFieldTemplateToken,

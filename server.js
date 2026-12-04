@@ -10,7 +10,12 @@ const marked = require("marked");
 const nano = require("nano");
 const multer = require("multer");
 const sharp = require("sharp");
-const { buildApiRequestTarget, applyTemplate, urlHasFieldPlaceholders } = require("./apiWorker");
+const {
+  buildApiRequestTarget,
+  applyTemplate,
+  urlHasFieldPlaceholders,
+  normalizeApiExtraHeaders,
+} = require("./apiWorker");
 const { validateUserPassword, getUserPasswordPolicyHint } = require("./userPasswordPolicy");
 
 const originalConsoleError = console.error.bind(console);
@@ -2342,7 +2347,13 @@ function buildApiDocFromSource(baseApi, name) {
     responseStart: typeof baseApi.responseStart === "string" ? baseApi.responseStart : "",
     responseEnd: typeof baseApi.responseEnd === "string" ? baseApi.responseEnd : "",
     ...(typeof baseApi.getQueryFromEntry === "boolean" ? { getQueryFromEntry: baseApi.getQueryFromEntry } : {}),
+    apiExtraHeaders:
+      typeof baseApi.apiExtraHeaders === "string" ? baseApi.apiExtraHeaders : "",
   };
+}
+
+function normalizeApiExtraHeadersField(body) {
+  return typeof body.apiExtraHeaders === "string" ? body.apiExtraHeaders.trim() : "";
 }
 
 /** New elenko_flow document from an existing flow (new _id on insert). */
@@ -4837,6 +4848,8 @@ function apiDocPayloadForApiWorker(apiDoc) {
     responseEnd: apiDoc.responseEnd,
   };
   if (typeof apiDoc.getQueryFromEntry === "boolean") o.getQueryFromEntry = apiDoc.getQueryFromEntry;
+  const extra = normalizeApiExtraHeaders(apiDoc.apiExtraHeaders);
+  if (extra && Object.keys(extra).length) o.extraHeaders = extra;
   return o;
 }
 
@@ -5212,7 +5225,11 @@ async function runPipeline(context, flowDoc) {
           }
         } catch (_) {}
       }
-      const input = enrichScriptInput(profileDoc, context.dataset);
+      const datasetForScript = { ...(context.dataset || {}) };
+      if (context.lastApiResponse && typeof context.lastApiResponse === "object") {
+        datasetForScript.lastApiResponse = context.lastApiResponse;
+      }
+      const input = enrichScriptInput(profileDoc, datasetForScript);
       const result = await runScriptInFlowWorker(script, input, timeoutMs);
       if (result.error) {
         sendFlowMessage("flow.scriptError", {
@@ -5315,8 +5332,29 @@ async function runPipeline(context, flowDoc) {
       const param = resolvePipelineStepParam(step, i, context, "api");
       if (!param) continue;
       const result = await runApiCallAndWait(param, context);
-      const bodyStr = (result.body === undefined || result.body === null) ? "" : (typeof result.body === "string" ? result.body : JSON.stringify(result.body));
-      context.lastApiResponse = { success: result.success, statusCode: result.statusCode, body: bodyStr, error: result.error };
+      const bodyFullStr =
+        result.bodyFull != null && String(result.bodyFull).trim() !== ""
+          ? typeof result.bodyFull === "string"
+            ? result.bodyFull
+            : JSON.stringify(result.bodyFull)
+          : result.body === undefined || result.body === null
+            ? ""
+            : typeof result.body === "string"
+              ? result.body
+              : JSON.stringify(result.body);
+      const bodyStr =
+        result.body === undefined || result.body === null
+          ? ""
+          : typeof result.body === "string"
+            ? result.body
+            : JSON.stringify(result.body);
+      context.lastApiResponse = {
+        success: result.success,
+        statusCode: result.statusCode,
+        body: bodyFullStr,
+        error: result.error,
+      };
+      context.dataset = { ...(context.dataset || {}), _lastApiBody: bodyFullStr };
       if (context.dataset && result.responseField && typeof result.responseField === "string" && result.responseField.trim()) {
         const fn = result.responseField.trim();
         let bodyToStore = bodyStr;
@@ -7464,20 +7502,29 @@ function startApiWorker() {
       const authType = p.authType || "";
       const responseStart = msg.responseStart;
       const responseEnd = msg.responseEnd;
+      const bodyFullStr =
+        msg.body === undefined || msg.body === null
+          ? ""
+          : typeof msg.body === "string"
+            ? msg.body
+            : JSON.stringify(msg.body);
       let bodyToResolve = msg.body;
       if (bodyToResolve != null && (responseStart || responseEnd)) {
-        const bodyStr = typeof bodyToResolve === "string" ? bodyToResolve : JSON.stringify(bodyToResolve);
-        const start = typeof responseStart === "string" && responseStart ? bodyStr.indexOf(responseStart) : 0;
+        const start = typeof responseStart === "string" && responseStart ? bodyFullStr.indexOf(responseStart) : 0;
         const startIdx = start === -1 ? 0 : start + (typeof responseStart === "string" && responseStart ? responseStart.length : 0);
-        const endIdx = (typeof responseEnd === "string" && responseEnd)
-          ? (bodyStr.indexOf(responseEnd, startIdx) === -1 ? bodyStr.length : bodyStr.indexOf(responseEnd, startIdx))
-          : bodyStr.length;
-        bodyToResolve = bodyStr.slice(startIdx, endIdx).trim();
+        const endIdx =
+          typeof responseEnd === "string" && responseEnd
+            ? bodyFullStr.indexOf(responseEnd, startIdx) === -1
+              ? bodyFullStr.length
+              : bodyFullStr.indexOf(responseEnd, startIdx)
+            : bodyFullStr.length;
+        bodyToResolve = bodyFullStr.slice(startIdx, endIdx).trim();
       }
       p.resolve({
         success: !!msg.success,
         statusCode: msg.statusCode ?? null,
         body: bodyToResolve,
+        bodyFull: bodyFullStr,
         error: msg.error ?? null,
         responseTarget: msg.responseTarget || "update",
         responseField: msg.responseField,
@@ -11851,6 +11898,7 @@ app.post("/api/apis", requireAdmin, async (req, res) => {
     if (Object.prototype.hasOwnProperty.call(body, "getQueryFromEntry")) {
       doc.getQueryFromEntry = body.getQueryFromEntry === true;
     }
+    doc.apiExtraHeaders = normalizeApiExtraHeadersField(body);
     const result = await configDb.insert(doc);
     res.status(201).json({ ok: true, id: result.id, rev: result.rev });
   } catch (err) {
@@ -11886,6 +11934,7 @@ app.put("/api/apis/:id", requireAdmin, async (req, res) => {
     if (Object.prototype.hasOwnProperty.call(body, "getQueryFromEntry")) {
       doc.getQueryFromEntry = body.getQueryFromEntry === true;
     }
+    doc.apiExtraHeaders = normalizeApiExtraHeadersField(body);
     const result = await configDb.insert(doc);
     res.json({ ok: true, id: result.id, rev: result.rev });
   } catch (err) {
@@ -21598,6 +21647,8 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
   const responseStartVal = doc && typeof doc.responseStart === "string" ? escapeHtml(doc.responseStart) : "";
   const responseEndVal = doc && typeof doc.responseEnd === "string" ? escapeHtml(doc.responseEnd) : "";
   const getQueryFromEntryChecked = isEdit && doc ? doc.getQueryFromEntry !== false : false;
+  const apiExtraHeadersVal =
+    doc && typeof doc.apiExtraHeaders === "string" ? escapeHtml(doc.apiExtraHeaders) : "";
   const returnToRaw = (typeof returnTo === "string" && returnTo.trim()) ? returnTo.trim() : "";
   const defaultNameForKey = nameVal ? encodeURIComponent(nameVal) : "";
   const keyEditHref = apiKeyRefRaw
@@ -21709,6 +21760,8 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
     </div>
     <div id="apiUserPassRefNotice" class="msg" style="margin-top:0.25rem;" aria-live="polite"></div>
     </div>
+    <label for="apiExtraHeaders">Extra HTTP headers <span class="sub">(optional) One per line, <code>Name: value</code>. Merged on every request; <code>Content-Type</code> is set automatically for POST/PUT/PATCH unless you override it here. Anthropic Claude example: <code>anthropic-version: 2023-06-01</code> with authentication <strong>X-API-Key header only</strong>.</span></label>
+    <textarea id="apiExtraHeaders" name="apiExtraHeaders" rows="3" style="width:100%;max-width:28rem;font-family:monospace;" placeholder="anthropic-version: 2023-06-01">${apiExtraHeadersVal}</textarea>
     <label for="template">Template <span class="sub">(optional) For POST/PUT/PATCH: request body with #fieldName# placeholders. Repeat fields: #fieldName(FIRST|LAST|ALL|n)# (n is 1-based row). Dialog history: wrap prior turns in <code>#REPEAT(N)# … #END REPEAT(N)#</code> using <code>#PROMPT(N)#</code> / <code>#RESPONSE(N)#</code> inside (loops rows 1 .. last−1), then <code>#PROMPT(LAST)#</code> for the current question. For GET: use only if you need a dynamic URL or body-like URL; otherwise leave empty and set the URL above.</span></label>
     <textarea id="template" name="template" placeholder='e.g. {"query":"#customer#"}' rows="4" style="width:100%;max-width:28rem;font-family:monospace;">${templateVal}</textarea>
     <label class="checkbox-row" for="getQueryFromEntry" style="display:flex;align-items:flex-start;gap:0.5rem;margin-top:0.75rem;max-width:32rem;color:var(--app-label, #8b949e);cursor:pointer;">
@@ -21776,7 +21829,7 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
         bBlock.style.display = 'block';
         upBlock.style.display = 'none';
       } else if (v === 'x-api-key') {
-        hint.textContent = 'The secret document value is sent only in the X-API-Key header. No Authorization header is sent.';
+        hint.textContent = 'The secret document value is sent only in the X-API-Key header (Anthropic Claude and similar). No Authorization header is sent. Add anthropic-version in Extra HTTP headers when required.';
         bBlock.style.display = 'block';
         upBlock.style.display = 'none';
       } else if (v === 'x-goog-api-key') {
@@ -21874,9 +21927,10 @@ function renderEditApiPage(doc, err, returnTo, appUi, prefillApiKeyRef, prefillU
       var responseField = (document.getElementById('responseField').value || '').trim();
       var responseStart = (document.getElementById('responseStart').value || '');
       var responseEnd = (document.getElementById('responseEnd').value || '');
+      var apiExtraHeaders = (document.getElementById('apiExtraHeaders').value || '');
       var urlApi = formId ? '/api/apis/' + encodeURIComponent(formId) : '/api/apis';
       var methodHttp = formId ? 'PUT' : 'POST';
-      var body = { name: name, description: description, url: url, method: method, apiAuthType: apiAuthType, template: template, responseField: responseField, responseStart: responseStart, responseEnd: responseEnd, apiKeyRef: apiKeyRef, apiUserRef: apiUserRef, apiPasswordRef: apiPasswordRef, getQueryFromEntry: getQueryFromEntry, responseTarget: responseTarget };
+      var body = { name: name, description: description, url: url, method: method, apiAuthType: apiAuthType, template: template, responseField: responseField, responseStart: responseStart, responseEnd: responseEnd, apiKeyRef: apiKeyRef, apiUserRef: apiUserRef, apiPasswordRef: apiPasswordRef, getQueryFromEntry: getQueryFromEntry, responseTarget: responseTarget, apiExtraHeaders: apiExtraHeaders };
       try {
         var r = await fetch(urlApi, { method: methodHttp, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         var data = await r.json();
