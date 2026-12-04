@@ -2542,6 +2542,8 @@ function buildProfileDocFromSource(baseProfile, name) {
   delete raw.dbCode8;
   /** Stubs without binary data break db.insert; copy route re-attaches start icon separately. */
   delete raw._attachments;
+  delete raw.deletedAt;
+  delete raw.deletedBy;
   raw.type = "elenko_profile";
   raw.name = name;
   raw.createdAt = new Date().toISOString();
@@ -5794,6 +5796,155 @@ function mergeFolderPackageIntoProfileListLayout(existingLayout, incomingSlice) 
 }
 
 const PROFILE_LIST_UNLINKED_GROUP_ID = "__elenko_unlinked_profiles__";
+const PROFILE_LIST_DELETED_GROUP_ID = "__elenko_deleted_profiles__";
+
+function isProfileDeleted(profileDoc) {
+  return !!(
+    profileDoc &&
+    profileDoc.deletedAt != null &&
+    String(profileDoc.deletedAt).trim() !== ""
+  );
+}
+
+function isElenkoProfileMissingOrDeleted(doc) {
+  return !doc || doc.type !== "elenko_profile" || isProfileDeleted(doc);
+}
+
+function partitionProfilesByDeleted(profiles) {
+  const active = [];
+  const deleted = [];
+  for (const p of profiles || []) {
+    if (!p || !p._id) continue;
+    if (isProfileDeleted(p)) deleted.push(p);
+    else active.push(p);
+  }
+  deleted.sort((a, b) =>
+    String(b.deletedAt || "").localeCompare(String(a.deletedAt || ""))
+  );
+  return { active, deleted };
+}
+
+/** Collect _id/_rev for all elenko_record docs with profileId (paginated Mango). */
+async function collectProfileRecordRevs(profileId) {
+  const pid = profileId != null ? String(profileId).trim() : "";
+  if (!pid || !db) return [];
+  const out = [];
+  const BATCH = 500;
+  let bookmark;
+  for (;;) {
+    const findOpts = {
+      selector: { type: "elenko_record", profileId: pid },
+      fields: ["_id", "_rev", "type", "profileId"],
+      limit: BATCH,
+    };
+    if (bookmark) findOpts.bookmark = bookmark;
+    const batch = await db.find(findOpts);
+    const docs = batch.docs || [];
+    for (const d of docs) {
+      if (d && d._id && d._rev && d.type === "elenko_record") {
+        out.push({ id: d._id, rev: d._rev });
+      }
+    }
+    if (docs.length < BATCH) break;
+    bookmark = batch.bookmark;
+    if (!bookmark) break;
+  }
+  return out;
+}
+
+async function countProfileRecords(profileId) {
+  const pid = profileId != null ? String(profileId).trim() : "";
+  if (!pid || !db) return 0;
+  try {
+    const countResult = await db.view("records", "countByProfile", { key: pid });
+    if (countResult.rows && countResult.rows[0]) return countResult.rows[0].value || 0;
+  } catch (_) {}
+  return (await collectProfileRecordRevs(pid)).length;
+}
+
+async function setRecordsMarkedForDeletion(profileId, marked) {
+  const pid = profileId != null ? String(profileId).trim() : "";
+  if (!pid || !db) return 0;
+  let updated = 0;
+  const BATCH = 200;
+  let bookmark;
+  for (;;) {
+    const findOpts = {
+      selector: { type: "elenko_record", profileId: pid },
+      limit: BATCH,
+    };
+    if (bookmark) findOpts.bookmark = bookmark;
+    const batch = await db.find(findOpts);
+    const docs = batch.docs || [];
+    for (const doc of docs) {
+      if (!doc || !doc._id || doc.type !== "elenko_record") continue;
+      const want = !!marked;
+      const has = doc.markedForDeletion === true;
+      if (want === has) continue;
+      if (want) doc.markedForDeletion = true;
+      else delete doc.markedForDeletion;
+      await db.insert(doc);
+      updated++;
+    }
+    if (docs.length < BATCH) break;
+    bookmark = batch.bookmark;
+    if (!bookmark) break;
+  }
+  if (updated) clearProfileListCache(pid);
+  return updated;
+}
+
+async function destroyAllProfileRecords(profileId) {
+  const entries = await collectProfileRecordRevs(profileId);
+  let deleted = 0;
+  for (const e of entries) {
+    try {
+      await db.destroy(e.id, e.rev);
+      deleted++;
+    } catch (err) {
+      if (err?.statusCode !== 404) throw err;
+    }
+  }
+  return deleted;
+}
+
+async function softDeleteElenkoProfile(profileDoc, req) {
+  const id = profileDoc._id;
+  const updated = { ...profileDoc };
+  updated.deletedAt = new Date().toISOString();
+  const by = getSessionUsername(req);
+  if (by) updated.deletedBy = by;
+  updated.updatedAt = updated.deletedAt;
+  const ins = await db.insert(updated);
+  await removeProfileFromListLayout(id, profileDoc.name);
+  await setRecordsMarkedForDeletion(id, true);
+  clearProfileListCache(id);
+  invalidateAppUiConfigCache();
+  return ins.rev;
+}
+
+async function restoreElenkoProfile(profileDoc) {
+  const id = profileDoc._id;
+  const updated = { ...profileDoc };
+  delete updated.deletedAt;
+  delete updated.deletedBy;
+  updated.updatedAt = new Date().toISOString();
+  const ins = await db.insert(updated);
+  await setRecordsMarkedForDeletion(id, false);
+  clearProfileListCache(id);
+  invalidateAppUiConfigCache();
+  return ins.rev;
+}
+
+async function permanentDeleteElenkoProfile(profileDoc) {
+  const id = profileDoc._id;
+  const deletedEntries = await destroyAllProfileRecords(id);
+  await removeProfileFromListLayout(id, profileDoc.name);
+  await db.destroy(id, profileDoc._rev);
+  clearProfileListCache();
+  invalidateAppUiConfigCache();
+  return deletedEntries;
+}
 
 function canonicalizeProfileListLayoutWithProfiles(layout, profiles) {
   const list = normalizeProfileListLayout(layout);
@@ -5844,7 +5995,7 @@ function buildProfileListSections(profiles, layout, opts) {
       sections.push(currentGroup);
     } else {
       const p = findProfileInListForLayoutRef(list, item.profileId);
-      if (!p) continue;
+      if (!p || isProfileDeleted(p)) continue;
       placedIds.add(p._id);
       const entry = profileListSectionEntry(p);
       if (currentGroup) currentGroup.profiles.push(entry);
@@ -5855,7 +6006,7 @@ function buildProfileListSections(profiles, layout, opts) {
   currentGroup = null;
 
   const unlisted = list
-    .filter((p) => !placedIds.has(p._id))
+    .filter((p) => !placedIds.has(p._id) && !isProfileDeleted(p))
     .sort((a, b) => String(a.name || a._id).localeCompare(String(b.name || b._id), undefined, { sensitivity: "base" }));
   if (unlisted.length > 0) {
   const unlistedEntries = unlisted.map((p) => profileListSectionEntry(p));
@@ -5888,16 +6039,21 @@ function renderProfileListTableRow(p, opts) {
   const mobileHideDate = !!(opts && opts.mobileHideDate);
   const groupId = opts && opts.groupId ? String(opts.groupId) : "";
   const showLinkToStart = !!(opts && opts.showLinkToStart);
+  const deletedSection = !!(opts && opts.deletedSection);
   const createdDate = p.createdAt ? formatDateOnly(p.createdAt) : "—";
   const truncate = (s, max) => (s && s.length > max ? s.slice(0, max) + "…" : s || "");
-  const href = adminMode
-    ? `/profile/${encodeURIComponent(p._id)}/edit`
-    : `/profile/${encodeURIComponent(p._id)}`;
+  const href = deletedSection
+    ? ""
+    : adminMode
+      ? `/profile/${encodeURIComponent(p._id)}/edit`
+      : `/profile/${encodeURIComponent(p._id)}`;
   const indexGapNote =
     p && p._elenkoIndexGap
       ? ` <span class="profile-index-gap" title="Found via CouchDB view, not the profile search index">[index gap]</span>`
       : "";
-  const nameCell = `<a href="${href}">${escapeHtml(p.name || p._id)}</a>${indexGapNote}`;
+  const nameCell = deletedSection
+    ? `<span class="profile-deleted-name">${escapeHtml(p.name || p._id)}</span>${indexGapNote}`
+    : `<a href="${href}">${escapeHtml(p.name || p._id)}</a>${indexGapNote}`;
   let descText = p.description || "";
   if (adminMode && p._elenkoIndexGap) {
     const note = "Not returned by profile index; still in CouchDB.";
@@ -5914,6 +6070,22 @@ function renderProfileListTableRow(p, opts) {
     ? ` class="profile-group-member" data-group-id="${escapeHtml(groupId)}"${hideMember ? " hidden" : ""}`
     : "";
   if (adminMode) {
+    if (deletedSection) {
+      const deletedWhen = p.deletedAt ? formatDateOnly(p.deletedAt) : "—";
+      const descWithDeleted =
+        (descCell && descCell !== escapeHtml("—") ? descCell + " — " : "") +
+        `<span class="sub">Deleted ${escapeHtml(deletedWhen)}</span>`;
+      return (
+        `<tr${groupAttrs}>` +
+        `<td>${nameCell}</td>` +
+        `<td>${descWithDeleted}</td>` +
+        dateTd +
+        `<td class="row-actions">` +
+        `<button type="button" class="copy-btn icon-action profile-restore-btn" data-id="${escapeHtml(p._id)}" data-rev="${escapeHtml(p._rev || "")}" aria-label="Restore profile" title="Restore profile">↩</button>` +
+        `<button type="button" class="delete-btn icon-action permanent-delete-profile-btn" data-id="${escapeHtml(p._id)}" data-rev="${escapeHtml(p._rev || "")}" aria-label="Delete permanently" title="Delete permanently">✕</button>` +
+        `</td></tr>`
+      );
+    }
     const linkStartBtn = showLinkToStart
       ? `<button type="button" class="copy-btn icon-action profile-link-start-btn" data-id="${escapeHtml(p._id)}" aria-label="Add to start page layout" title="Add to start page layout">⊕</button>`
       : "";
@@ -5943,14 +6115,21 @@ function renderGroupedProfileListBody(sections, opts) {
       const label = escapeHtml(section.label);
       const count = section.profiles.length;
       const isUnlinked = !!(section.unlinked || section.id === PROFILE_LIST_UNLINKED_GROUP_ID);
+      const isDeleted = !!(section.deleted || section.id === PROFILE_LIST_DELETED_GROUP_ID);
       const expanded = isUnlinked;
       const toggleClass = expanded ? "profile-group-toggle" : "profile-group-toggle collapsed";
       const ariaExpanded = expanded ? "true" : "false";
       const headerExtra = isUnlinked
         ? ' <span class="profile-group-hint">Profile documents not linked on the start page layout</span>'
-        : "";
+        : isDeleted
+          ? ' <span class="profile-group-hint">Soft-deleted; linked entries are kept and marked for deletion until restore or permanent delete</span>'
+          : "";
+      const headerClass =
+        "profile-group-header" +
+        (isUnlinked ? " profile-group-header--unlinked" : "") +
+        (isDeleted ? " profile-group-header--deleted" : "");
       html +=
-        `<tr class="profile-group-header${isUnlinked ? " profile-group-header--unlinked" : ""}" data-group-id="${gid}"><td colspan="${colspan}">` +
+        `<tr class="${headerClass}" data-group-id="${gid}"><td colspan="${colspan}">` +
         `<button type="button" class="${toggleClass}" data-group-id="${gid}" aria-expanded="${ariaExpanded}">` +
         `<span class="profile-group-chevron" aria-hidden="true">▶</span> ${label} ` +
         `<span class="profile-group-count">(${count})</span></button>${headerExtra}</td></tr>`;
@@ -5961,6 +6140,7 @@ function renderGroupedProfileListBody(sections, opts) {
           mobileHideDate,
           groupId: section.id,
           showLinkToStart: isUnlinked,
+          deletedSection: isDeleted,
           groupInitiallyHidden: !expanded,
         });
       }
@@ -5983,6 +6163,8 @@ const PROFILE_LIST_GROUP_STYLES = `
     .profile-group-toggle:not(.collapsed) .profile-group-chevron { transform: rotate(90deg); }
     .profile-group-count { color: var(--app-label, #8b949e); font-weight: 400; font-size: 0.92em; }
     .profile-group-header--unlinked td { border-top: 2px solid var(--app-table-border, #21262d); }
+    .profile-group-header--deleted td { border-top: 2px solid var(--app-table-border, #21262d); }
+    .profile-deleted-name { color: var(--app-label, #8b949e); }
     .profile-group-hint { display: block; margin-top: 0.25rem; font-size: 0.85rem; font-weight: 400; color: var(--app-label, #8b949e); }
     .profile-index-gap { font-size: 0.75rem; color: #d29922; margin-left: 0.35rem; vertical-align: middle; }
     .btn-secondary { background: #21262d; color: var(--app-text, #e6edf3); border: 1px solid var(--app-table-border, #30363d); padding: 0.5rem 1rem; border-radius: 6px; cursor: pointer; font: inherit; margin-bottom: 1rem; }
@@ -8278,7 +8460,9 @@ function canUserSeePersonalEncryptedProfile(req, profileDoc) {
 }
 
 function filterProfilesVisibleToUser(req, profiles) {
-  return (profiles || []).filter((p) => canUserSeePersonalEncryptedProfile(req, p));
+  return (profiles || []).filter(
+    (p) => canUserSeePersonalEncryptedProfile(req, p) && !isProfileDeleted(p)
+  );
 }
 
 const ELENKO_PROFILES_LIST_LIMIT = 5000;
@@ -8288,7 +8472,10 @@ async function loadElenkoProfileDocByLayoutRef(dbInstance, ref, fields) {
   if (!dbInstance || !key) return null;
   try {
     const full = await dbInstance.get(key);
-    if (full && full.type === "elenko_profile") return pickElenkoProfileFields(full, fields);
+    if (full && full.type === "elenko_profile") {
+      if (isProfileDeleted(full)) return null;
+      return pickElenkoProfileFields(full, fields);
+    }
   } catch (e) {
     if (e && e.statusCode !== 404) throw e;
   }
@@ -8471,12 +8658,14 @@ function computePlacedProfileIds(profiles, layout) {
 
 function filterUnlinkedElenkoProfiles(profiles, layout) {
   const placed = computePlacedProfileIds(profiles, layout);
-  return (profiles || []).filter((p) => p && p._id && !placed.has(String(p._id)));
+  return (profiles || []).filter(
+    (p) => p && p._id && !placed.has(String(p._id)) && !isProfileDeleted(p)
+  );
 }
 
 /** Admin list: merge CouchDB view so profile docs missing from Mango still appear. */
 async function findElenkoProfilesForAdminList(dbInstance) {
-  const fields = ["_id", "_rev", "name", "description", "createdAt"];
+  const fields = ["_id", "_rev", "name", "description", "createdAt", "deletedAt", "deletedBy"];
   return findAllElenkoProfiles(dbInstance, { fields });
 }
 
@@ -9258,7 +9447,7 @@ async function initCouch(options) {
     if (e.statusCode !== 409) throw e;
   }
 
-  // Index for pending-deletions list and all-documents list
+  // Index for all-documents list
   try {
     await db.createIndex({
       index: { fields: ["type"] },
@@ -10010,7 +10199,7 @@ app.use(hydrateKeyFileSession);
 const ELENKO_SERVER_BUILD_ID = "2026-11-10-unlinked-profiles";
 
 async function sendUnlinkedProfilesPage(res) {
-  const fields = ["_id", "_rev", "name", "description", "createdAt"];
+  const fields = ["_id", "_rev", "name", "description", "createdAt", "deletedAt", "deletedBy"];
   const profiles = await findAllElenkoProfiles(db, { fields });
   const appUi = await getAppUiConfig();
   const layout = appUi && appUi.profileListLayout;
@@ -10096,7 +10285,7 @@ app.post("/api/profiles/:id/link-to-start-layout", requireAdmin, async (req, res
   try {
     const id = req.params.id;
     const doc = await db.get(id);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).json({ error: "Profile not found" });
     }
     await insertUngroupedProfileIntoListLayoutIfMissing(doc);
@@ -10280,7 +10469,7 @@ app.get("/api/profiles/:id/start-icon", requireAuth, async (req, res) => {
   try {
     const id = req.params.id;
     const doc = await db.get(id);
-    if (!doc || doc.type !== "elenko_profile") return res.status(404).end();
+    if (isElenkoProfileMissingOrDeleted(doc)) return res.status(404).end();
     const fn = typeof doc.startIconFile === "string" ? doc.startIconFile.trim() : "";
     if (!fn || !doc._attachments || !doc._attachments[fn]) return res.status(404).end();
     const stub = doc._attachments[fn];
@@ -11524,7 +11713,7 @@ app.get("/api/profiles", async (req, res) => {
 app.get("/documents", requireAdmin, async (req, res) => {
   try {
     const result = await db.find({
-      selector: { type: { $in: ["elenko_profile", "elenko_record", "elenko_pending_deletions", "elenko_entry_form"] } },
+      selector: { type: { $in: ["elenko_profile", "elenko_record", "elenko_entry_form"] } },
       sort: [{ type: "asc" }, { _id: "asc" }],
       limit: MAX_ENTRIES_PER_PROFILE * 2,
     });
@@ -13529,7 +13718,7 @@ app.post("/api/import-profile", requireAdmin, async (req, res) => {
 app.get("/profile/:id/edit", requireAdmin, async (req, res) => {
   try {
     const doc = await db.get(req.params.id);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     let forms = [];
@@ -13630,7 +13819,7 @@ app.put("/api/profiles/:id", requireAdmin, async (req, res) => {
       return res.status(400).json({ error: "Name and _rev are required" });
     }
     const doc = await db.get(id);
-    if (doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).json({ error: "Profile not found" });
     }
     const prevDbCode8 = doc.dbCode8;
@@ -14002,7 +14191,7 @@ app.post("/api/profiles/:id/reassign-entries", requireAdmin, async (req, res) =>
 app.get("/profile/:id/entry/new", requireEditor, async (req, res) => {
   try {
     const doc = await db.get(req.params.id);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     const out = await insertNewEntryDocument(db, doc, req, {}, { discardOnCancel: true });
@@ -14190,7 +14379,7 @@ app.get("/profile/:id/entry/:entryId", async (req, res) => {
     const profileId = req.params.id;
     const entryId = req.params.entryId;
     const doc = await db.get(profileId);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     const encAccess = await resolveProfileEncryptionAccess(req, doc);
@@ -14294,7 +14483,7 @@ app.get("/profile/:id/entry/:entryId/edit", requireEditor, async (req, res) => {
     const profileId = req.params.id;
     const entryId = req.params.entryId;
     const doc = await db.get(profileId);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     const encAccess = await resolveProfileEncryptionAccess(req, doc);
@@ -14971,50 +15160,10 @@ app.post("/api/profiles/:id/entries/bulk-run-flow", requireAuth, async (req, res
   }
 });
 
-app.get("/deletions", requireAdmin, async (req, res) => {
-  try {
-    const result = await db.find({
-      selector: { type: "elenko_pending_deletions" },
-    });
-    const batches = result.docs || [];
-    const appUi = await getAppUiConfig();
-    res.set("Content-Type", "text/html; charset=utf-8");
-    res.send(renderDeletionsPage(batches, appUi));
-  } catch (err) {
-    console.error("Error loading deletions:", err);
-    res.status(500).send(renderErrorPage(err.message));
-  }
-});
-
-app.post("/api/deletions/:batchId/execute", requireAdmin, async (req, res) => {
-  try {
-    const batchId = req.params.batchId;
-    const batch = await db.get(batchId);
-    if (!batch || batch.type !== "elenko_pending_deletions") {
-      return res.status(404).json({ error: "Batch not found" });
-    }
-    const entries = Array.isArray(batch.entries) ? batch.entries : [];
-    for (const e of entries) {
-      try {
-        await db.destroy(e.id, e.rev);
-      } catch (err) {
-        if (err?.statusCode !== 404) throw err;
-      }
-    }
-    await db.destroy(batchId, batch._rev);
-    clearProfileListCache();
-    res.json({ ok: true, deleted: entries.length });
-  } catch (err) {
-    if (err?.statusCode === 404) return res.status(404).json({ error: "Batch not found" });
-    console.error("Error executing deletions:", err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
 app.get("/profile/:id/delete", requireAdmin, async (req, res) => {
   try {
     const doc = await db.get(req.params.id);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     res.set("Content-Type", "text/html; charset=utf-8");
@@ -15036,7 +15185,7 @@ app.post("/api/profiles/:id/copy", requireAdmin, async (req, res) => {
       if (e.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
       throw e;
     }
-    if (!baseDoc || baseDoc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(baseDoc)) {
       return res.status(404).json({ error: "Profile not found" });
     }
     const nameResult = await db.find({
@@ -15089,28 +15238,14 @@ app.post("/api/profiles/:id/delete", requireAdmin, async (req, res) => {
     if (!doc || doc.type !== "elenko_profile") {
       return res.status(404).json({ error: "Profile not found" });
     }
+    if (isProfileDeleted(doc)) {
+      return res.status(400).json({ error: "Profile is already deleted" });
+    }
     if (doc._rev !== _rev) {
       return res.status(409).json({ error: "Profile was modified; refresh and try again" });
     }
-    const recordsResult = await db.find({
-      selector: { type: "elenko_record", profileId: id },
-      fields: ["_id", "_rev"],
-      limit: MAX_ENTRIES_PER_PROFILE,
-    });
-    const entries = (recordsResult.docs || []).map((r) => ({ id: r._id, rev: r._rev }));
-    await db.destroy(id, _rev);
-    await removeProfileFromListLayout(id, doc.name);
-    let redirect = "/";
-    if (entries.length > 0) {
-      await db.insert({
-        type: "elenko_pending_deletions",
-        profileName: doc.name || id,
-        entries,
-        createdAt: new Date().toISOString(),
-      });
-      redirect = "/deletions";
-    }
-    res.json({ ok: true, redirect });
+    const rev = await softDeleteElenkoProfile(doc, req);
+    res.json({ ok: true, redirect: "/profiles", rev });
   } catch (err) {
     if (err?.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
     if (err?.statusCode === 409) return res.status(409).json({ error: "Conflict" });
@@ -15119,10 +15254,76 @@ app.post("/api/profiles/:id/delete", requireAdmin, async (req, res) => {
   }
 });
 
+app.post("/api/profiles/:id/restore", requireAdmin, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const { _rev } = req.body || {};
+    if (!_rev) return res.status(400).json({ error: "Missing _rev" });
+    const doc = await db.get(id);
+    if (!doc || doc.type !== "elenko_profile") {
+      return res.status(404).json({ error: "Profile not found" });
+    }
+    if (!isProfileDeleted(doc)) {
+      return res.status(400).json({ error: "Profile is not deleted" });
+    }
+    if (doc._rev !== _rev) {
+      return res.status(409).json({ error: "Profile was modified; refresh and try again" });
+    }
+    const rev = await restoreElenkoProfile(doc);
+    res.json({ ok: true, redirect: "/profiles", rev });
+  } catch (err) {
+    if (err?.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
+    if (err?.statusCode === 409) return res.status(409).json({ error: "Conflict" });
+    console.error("Error restoring profile:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/profiles/:id/linked-entry-count", requireAdmin, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const doc = await db.get(id);
+    if (!doc || doc.type !== "elenko_profile") {
+      return res.status(404).json({ error: "Profile not found" });
+    }
+    const count = await countProfileRecords(id);
+    res.json({ ok: true, count });
+  } catch (err) {
+    if (err?.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
+    console.error("linked-entry-count:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/profiles/:id/permanent-delete", requireAdmin, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const { _rev } = req.body || {};
+    if (!_rev) return res.status(400).json({ error: "Missing _rev" });
+    const doc = await db.get(id);
+    if (!doc || doc.type !== "elenko_profile") {
+      return res.status(404).json({ error: "Profile not found" });
+    }
+    if (!isProfileDeleted(doc)) {
+      return res.status(400).json({ error: "Permanent delete is only allowed for deleted profiles" });
+    }
+    if (doc._rev !== _rev) {
+      return res.status(409).json({ error: "Profile was modified; refresh and try again" });
+    }
+    const deletedEntries = await permanentDeleteElenkoProfile(doc);
+    res.json({ ok: true, redirect: "/profiles", deletedEntries });
+  } catch (err) {
+    if (err?.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
+    if (err?.statusCode === 409) return res.status(409).json({ error: "Conflict" });
+    console.error("Error permanently deleting profile:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/profile/:id", async (req, res) => {
   try {
     const doc = await db.get(req.params.id);
-    if (!doc || doc.type !== "elenko_profile") {
+    if (isElenkoProfileMissingOrDeleted(doc)) {
       return res.status(404).send(renderErrorPage("Profile not found"));
     }
     if (!canUserSeePersonalEncryptedProfile(req, doc)) {
@@ -18394,107 +18595,6 @@ function renderElenkoDatabasePage(doc, records, role, pagination = {}) {
 </html>`;
 }
 
-function renderDeletionsPage(batches, appUi) {
-  const theme = normalizeAppTheme(appUi && appUi.theme);
-  const themeVars = getAppThemeVars(theme);
-  const batchRows =
-    batches.length > 0
-      ? batches
-          .map((b) => {
-            const profileName = escapeHtml(b.profileName || "Profile");
-            const entries = Array.isArray(b.entries) ? b.entries : [];
-            const count = entries.length;
-            const idList = entries.map((e) => escapeHtml(e.id)).join(", ");
-            const executeUrl = "/api/deletions/" + encodeURIComponent(b._id) + "/execute";
-            return `
-    <div class="batch">
-      <p class="batch-title"><strong>${profileName}</strong> — ${count} document(s) marked for deletion</p>
-      <p class="batch-ids">${idList || "—"}</p>
-      <button type="button" class="btn btn-danger batch-delete" data-url="${escapeHtml(executeUrl)}">Delete all</button>
-    </div>`;
-          })
-          .join("")
-      : `<p class="empty">No documents marked for deletion.</p>`;
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  ${FAVICON_LINKS}
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Elenko – Marked for deletion</title>
-  <style>
-    ${themeVars}
-    * { box-sizing: border-box; }
-    body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; background: var(--app-bg, #0f1419); color: var(--app-text, #e6edf3); max-width: 42rem; }
-    h1 { font-weight: 600; margin-bottom: 0.5rem; }
-    .sub { color: var(--app-label, #8b949e); margin-bottom: 1.5rem; }
-    .actions { margin-bottom: 1.5rem; }
-    .actions a { color: var(--app-link, #58a6ff); text-decoration: none; }
-    .actions a:hover { text-decoration: underline; }
-    .actions > a:first-of-type {
-      font-size: 1.35rem;
-      line-height: 1;
-    }
-    @media (max-width: 768px) {
-      .actions > a:first-of-type {
-        font-size: 1.9rem;
-        line-height: 1;
-        padding: 0.45rem 0.65rem;
-        margin: -0.45rem 0.5rem -0.45rem 0;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        min-width: 2.75rem;
-        min-height: 2.75rem;
-      }
-    }
-    .batch { background: var(--app-table-bg, #161b22); border: 1px solid var(--app-table-border, #21262d); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
-    .batch-title { margin: 0 0 0.5rem 0; }
-    .batch-ids { font-size: 0.875rem; color: var(--app-label, #8b949e); word-break: break-all; margin: 0 0 0.75rem 0; }
-    .btn { padding: 0.5rem 1rem; border-radius: 6px; border: none; cursor: pointer; font-size: 0.875rem; }
-    .btn-danger { background: #da3633; color: #fff; }
-    .btn-danger:hover { background: #f85149; }
-    .btn-danger:disabled { opacity: 0.6; cursor: not-allowed; }
-    .empty { color: var(--app-label, #8b949e); font-style: italic; }
-    .msg { margin-top: 1rem; padding: 0.5rem; border-radius: 6px; }
-    .msg.err { background: #3d1f1f; color: #f85149; }
-    .msg.ok { background: #1a2f1a; color: #3fb950; }
-  </style>
-</head>
-<body>
-  <div class="actions"><a href="/" class="app-back-start">← Start</a></div>
-  <h1>Marked for deletion</h1>
-  <p class="sub">Documents marked when deleting a profile. Delete them permanently below.</p>
-  ${batchRows}
-  <div id="msg"></div>
-  <script>
-    document.querySelectorAll('.batch-delete').forEach(btn => {
-      btn.onclick = async () => {
-        const url = btn.getAttribute('data-url');
-        btn.disabled = true;
-        const msgEl = document.getElementById('msg');
-        msgEl.textContent = '';
-        msgEl.className = 'msg';
-        try {
-          const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
-          const result = await r.json();
-          if (!r.ok) { msgEl.textContent = result.error || 'Failed'; msgEl.className = 'msg err'; btn.disabled = false; return; }
-          msgEl.textContent = 'Deleted.';
-          msgEl.className = 'msg ok';
-          setTimeout(() => window.location.reload(), 600);
-        } catch (err) {
-          msgEl.textContent = err.message || 'Request failed';
-          msgEl.className = 'msg err';
-          btn.disabled = false;
-        }
-      };
-    });
-  </script>
-</body>
-</html>`;
-}
-
 function renderEntryFormsListPage(forms, appUi) {
   const theme = normalizeAppTheme(appUi && appUi.theme);
   const themeVars = getAppThemeVars(theme);
@@ -18998,8 +19098,9 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
   const theme = normalizeAppTheme(appUi && appUi.theme);
   const themeVars = getAppThemeVars(theme);
   const layout = appUi && appUi.profileListLayout;
-  const unlinkedList = filterUnlinkedElenkoProfiles(profiles, layout);
-  const sections = buildProfileListSections(profiles, layout, {
+  const { active: activeProfiles, deleted: deletedProfiles } = partitionProfilesByDeleted(profiles);
+  const unlinkedList = filterUnlinkedElenkoProfiles(activeProfiles, layout);
+  const sections = buildProfileListSections(activeProfiles, layout, {
     unlinkedAsGroup: true,
   });
   const unlinkedOnly = !!(pageOpts && pageOpts.unlinkedOnly);
@@ -19037,8 +19138,24 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
       ]);
     }
   }
+  if (deletedProfiles.length > 0) {
+    const hasDeletedSection = sectionsForRender.some(
+      (s) => s && s.kind === "group" && (s.deleted || s.id === PROFILE_LIST_DELETED_GROUP_ID)
+    );
+    if (!hasDeletedSection) {
+      sectionsForRender = sectionsForRender.concat([
+        {
+          kind: "group",
+          id: PROFILE_LIST_DELETED_GROUP_ID,
+          label: "Deleted profiles",
+          profiles: deletedProfiles.map((p) => profileListSectionEntry(p)),
+          deleted: true,
+        },
+      ]);
+    }
+  }
   const rows =
-    profiles.length > 0
+    activeProfiles.length > 0 || deletedProfiles.length > 0
       ? renderGroupedProfileListBody(sectionsForRender, { adminMode: true, mobileHideDate: false })
       : `
         <tr>
@@ -19135,7 +19252,7 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
   <!-- elenko-build ${ELENKO_SERVER_BUILD_ID} -->
   <div class="actions"><a href="/" class="app-back-start">← Start</a><a href="/profile/create" class="btn">Create Elenko database</a><a href="/unlinked-profiles">Unlinked profiles</a><a href="/profile-list-layout">List layout</a></div>
   <h1>Elenko profiles</h1>
-  <p class="sub">All database profiles. Folders match the start page layout (<a href="/profile-list-layout">edit layout</a>). Name opens the profile edit page (not the entry list). Use ⧉ to duplicate a profile (entries are not copied). Profiles missing from the start page appear under <strong>Unlinked</strong> at the bottom; use ⊕ to add them to the layout.</p>
+  <p class="sub">All database profiles. Folders match the start page layout (<a href="/profile-list-layout">edit layout</a>). Name opens the profile edit page (not the entry list). Use ⧉ to duplicate a profile (entries are not copied). Profiles missing from the start page appear under <strong>Unlinked</strong>; soft-deleted profiles under <strong>Deleted profiles</strong> (↩ restore, ✕ permanent delete including all linked entries).</p>
   <div class="profiles-unlinked-toolbar">
     <a href="${escapeHtml(unlinkedToggleHref)}" class="btn-secondary" style="text-decoration:none;display:inline-block;">${escapeHtml(unlinkedToggleLabel)}</a>
     <a href="/unlinked-profiles" class="btn-secondary" style="text-decoration:none;display:inline-block;">Unlinked profiles page</a>
@@ -19183,7 +19300,7 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
           var id = btn.getAttribute('data-id');
           var rev = btn.getAttribute('data-rev');
           if (!id || !rev) { showErr('Missing revision; refresh the page.'); return; }
-          if (!confirm('Delete this Elenko profile? Entries will be removed or listed under Marked for deletion if you confirm there.')) return;
+          if (!confirm('Move this profile to Deleted profiles? Linked entries are kept and marked for deletion until you restore or permanently delete the profile.')) return;
           btn.disabled = true;
           if (msgEl) { msgEl.style.display = 'none'; msgEl.textContent = ''; }
           fetch('/api/profiles/' + encodeURIComponent(id) + '/delete', {
@@ -19195,9 +19312,7 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
             .then(function(o) {
               btn.disabled = false;
               if (o.ok) {
-                var red = o.data && o.data.redirect;
-                if (red === '/deletions') window.location.href = '/deletions';
-                else window.location.href = '/profiles';
+                window.location.href = (o.data && o.data.redirect) || '/profiles';
                 return;
               }
               showErr(o.data && o.data.error ? o.data.error : 'Delete failed');
@@ -19205,6 +19320,64 @@ function renderProfilesListPage(profiles, appUi, pageOpts) {
             .catch(function(e) {
               btn.disabled = false;
               showErr(e.message || 'Delete failed');
+            });
+        });
+      });
+      document.querySelectorAll('.profile-restore-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var id = btn.getAttribute('data-id');
+          var rev = btn.getAttribute('data-rev');
+          if (!id || !rev) { showErr('Missing revision; refresh the page.'); return; }
+          if (!confirm('Restore this profile? It will appear as unlinked on the start page layout. Linked entries will be usable again.')) return;
+          btn.disabled = true;
+          fetch('/api/profiles/' + encodeURIComponent(id) + '/restore', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ _rev: rev })
+          })
+            .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+            .then(function(o) {
+              btn.disabled = false;
+              if (o.ok) { window.location.reload(); return; }
+              showErr(o.data && o.data.error ? o.data.error : 'Restore failed');
+            })
+            .catch(function(e) {
+              btn.disabled = false;
+              showErr(e.message || 'Restore failed');
+            });
+        });
+      });
+      document.querySelectorAll('.permanent-delete-profile-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var id = btn.getAttribute('data-id');
+          var rev = btn.getAttribute('data-rev');
+          if (!id || !rev) { showErr('Missing revision; refresh the page.'); return; }
+          btn.disabled = true;
+          fetch('/api/profiles/' + encodeURIComponent(id) + '/linked-entry-count')
+            .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+            .then(function(o) {
+              btn.disabled = false;
+              var count = (o.ok && o.data && typeof o.data.count === 'number') ? o.data.count : 0;
+              var msg = 'Permanently delete this profile';
+              if (count) msg += ' and ' + count + ' linked entr' + (count === 1 ? 'y' : 'ies');
+              msg += '? This cannot be undone.';
+              if (!confirm(msg)) return;
+              btn.disabled = true;
+              return fetch('/api/profiles/' + encodeURIComponent(id) + '/permanent-delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ _rev: rev })
+              }).then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); });
+            })
+            .then(function(o) {
+              if (!o) return;
+              btn.disabled = false;
+              if (o.ok) { window.location.reload(); return; }
+              showErr(o.data && o.data.error ? o.data.error : 'Permanent delete failed');
+            })
+            .catch(function(e) {
+              btn.disabled = false;
+              showErr(e.message || 'Permanent delete failed');
             });
         });
       });
@@ -22987,7 +23160,7 @@ function renderDeleteProfilePage(doc) {
   <h1>Delete profile</h1>
   <p class="sub">Really delete this profile?</p>
   <p><strong>${name}</strong></p>
-  <p class="warning">This will remove the profile document. All linked entries will be marked for deletion; you can remove them permanently from the "Marked for deletion" page.</p>
+  <p class="warning">This moves the profile to <strong>Deleted profiles</strong> on the admin list. Linked entries are kept and marked for deletion until you restore or permanently delete the profile. Flows and forms are not changed.</p>
   <form id="delete-form">
     <input type="hidden" id="rev" value="${rev}">
     <button type="submit" class="btn btn-danger">Yes, delete</button>
@@ -23024,13 +23197,8 @@ function renderDeleteProfilePage(doc) {
 
 function summarizeAllDocumentsRow(d, profileMap) {
   if (d.type === "elenko_profile") {
-    return escapeHtml(d.name || "—");
-  }
-  if (d.type === "elenko_pending_deletions") {
-    return (
-      (d.profileName ? escapeHtml(d.profileName) + " · " : "") +
-      (Array.isArray(d.entries) ? d.entries.length + " entries" : "batch")
-    );
+    const deletedNote = isProfileDeleted(d) ? ' <span class="sub">(deleted)</span>' : "";
+    return escapeHtml(d.name || "—") + deletedNote;
   }
   if (d.type === "elenko_record" && d.profileId) {
     const profile = profileMap[d.profileId];
@@ -23291,7 +23459,7 @@ function renderStartPage(profiles, role, appUi, keyFileNotice, appConfigAttachme
   const actionsAdmin = '<a href="/profile/create" class="btn">Create Elenko database</a>';
   const actionsUser = "";
   const userAdminOptions = '<option value="" disabled selected>Admin</option><option value="/account/change-password">Change password</option><option value="/account/unlock-keyfile">Provide key file</option>' + (isAdmin ? '<option value="/account/couchdb-password">CouchDB password</option><option value="/account/users">Manage users</option><option value="/account/users/create">Create user</option>' : '');
-  const specialOptions = '<option value="" disabled selected>Special</option><option value="/app-config">Application design / theme</option><option value="/application-properties">Application properties</option><option value="/debug">Debug / Flow Log</option><option value="/profile-list-layout">Database list layout</option><option value="/config-export-import">Export / Import configuration</option><option value="/data-export-import">Export / Import data</option><option value="/profiles">Elenko profiles</option><option value="/unlinked-profiles">Unlinked profiles</option><option value="/entry-forms">Single Entry forms</option><option value="/queries">Linked queries</option><option value="/federation">Federation</option><option value="/documents">All documents</option><option value="/deletions">Marked for deletion</option>';
+  const specialOptions = '<option value="" disabled selected>Special</option><option value="/app-config">Application design / theme</option><option value="/application-properties">Application properties</option><option value="/debug">Debug / Flow Log</option><option value="/profile-list-layout">Database list layout</option><option value="/config-export-import">Export / Import configuration</option><option value="/data-export-import">Export / Import data</option><option value="/profiles">Elenko profiles</option><option value="/unlinked-profiles">Unlinked profiles</option><option value="/entry-forms">Single Entry forms</option><option value="/queries">Linked queries</option><option value="/federation">Federation</option><option value="/documents">All documents</option>';
   const actionsCommon = '<a href="/logout" class="btn-logout">Log out</a>';
 
   return `<!DOCTYPE html>
@@ -24404,7 +24572,7 @@ function renderEditProfilePage(doc, forms = [], appUi, keyFileUsers = [], flows 
     const deleteBtn = document.getElementById('delete-profile-btn');
     if (deleteBtn) {
       deleteBtn.onclick = async () => {
-        if (!confirm('Really delete this profile? This cannot be undone.')) return;
+        if (!confirm('Move this profile to Deleted profiles? Linked entries are kept and marked for deletion until restore or permanent delete.')) return;
         deleteBtn.disabled = true;
         msgEl.textContent = '';
         msgEl.className = 'msg err';
