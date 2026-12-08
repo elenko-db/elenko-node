@@ -22,13 +22,10 @@
 //
 // output._createMany rows may set _targetProfileId to push into another profile.
 
-var raw = input && typeof input.rssXml === "string" ? input.rssXml : "";
-var sourceName = input && input.sourceName != null ? String(input.sourceName) : "";
-var targetProfileId = input && input.targetProfileId != null ? String(input.targetProfileId).trim() : "";
-function resolveMaxItems(raw) {
-  if (raw == null) return 40;
+function resolveScalarField(raw) {
+  if (raw == null) return "";
   var s = String(raw).trim();
-  if (!s) return 40;
+  if (!s) return "";
   if (s.charAt(0) === "{") {
     try {
       var parsed = JSON.parse(s);
@@ -37,6 +34,29 @@ function resolveMaxItems(raw) {
       }
     } catch (_) {}
   }
+  return s;
+}
+
+function pickRssXml(input) {
+  if (input && typeof input.rssXml === "string" && input.rssXml.trim()) return input.rssXml;
+  if (input && typeof input._lastApiBody === "string" && input._lastApiBody.trim()) return input._lastApiBody;
+  if (
+    input &&
+    input.lastApiResponse &&
+    typeof input.lastApiResponse.body === "string" &&
+    input.lastApiResponse.body.trim()
+  ) {
+    return input.lastApiResponse.body;
+  }
+  return "";
+}
+
+var raw = pickRssXml(input);
+var sourceName = resolveScalarField(input && input.sourceName);
+var targetProfileId = resolveScalarField(input && input.targetProfileId);
+function resolveMaxItems(raw) {
+  var s = resolveScalarField(raw);
+  if (!s) return 40;
   var n = parseInt(s, 10);
   if (!Number.isFinite(n) || n <= 0) return 40;
   return Math.min(n, 100);
@@ -48,13 +68,26 @@ function runTimestampIso() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+if (!targetProfileId) {
+  output._createMany = [];
+  output.lastRun = runTimestampIso();
+  output._writeLog({
+    level: "error",
+    stage: "config",
+    message:
+      "targetProfileId is empty. Set the news inbox profile id or name on this feed config entry. Imports are not written to the RSS config profile.",
+  });
+  return;
+}
+
 if (!raw.trim()) {
   output._createMany = [];
   output.lastRun = runTimestampIso();
   output._writeLog({
     level: "error",
     stage: "input",
-    message: "rssXml is empty. Add a Call API step with Response field rssXml (GET #feedUrl#).",
+    message:
+      "RSS body is empty. Call API GET #feedUrl# with Response field rssXml (update entry) or Forward to next step (read from lastApiResponse / _lastApiBody).",
   });
   return;
 }
