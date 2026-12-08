@@ -3257,7 +3257,23 @@ function normalizeListFlowConfigItem(item, profileDoc) {
   ) {
     showOnlyWhenSelect = false;
   }
-  return { flowId, label, enabled, showOnlyWhenSelect };
+  const showInDefaultEntryView =
+    item.showInDefaultEntryView === true || item.showInDefaultEntryView === "true";
+  return { flowId, label, enabled, showOnlyWhenSelect, showInDefaultEntryView };
+}
+
+function profileAllowsDefaultEntryViewListFlow(profileDoc, flowRef) {
+  const ref = typeof flowRef === "string" ? flowRef.trim() : "";
+  if (!ref) return false;
+  const configs = Array.isArray(profileDoc && profileDoc.listFlowConfigs) ? profileDoc.listFlowConfigs : [];
+  return configs.some((item) => {
+    const norm = normalizeListFlowConfigItem(item, profileDoc);
+    return norm && norm.enabled && norm.showInDefaultEntryView && norm.flowId === ref;
+  });
+}
+
+function getProfileDefaultEntryViewFlowConfigs(profileDoc) {
+  return getProfileListFlowConfigs(profileDoc).filter((c) => c.showInDefaultEntryView);
 }
 
 function getProfileListFlowConfigs(profileDoc) {
@@ -14256,6 +14272,37 @@ app.post("/api/profile/:id/entry/:entryId/send-to-flow", requireAuth, async (req
         // form missing
       }
     }
+    const flowIdFromBody =
+      req.body && typeof req.body.flowId === "string" ? req.body.flowId.trim() : "";
+    if (flowIdFromBody && profileAllowsDefaultEntryViewListFlow(doc, flowIdFromBody) && configDb) {
+      try {
+        const flowDoc = await resolveFlowDocByRef(flowIdFromBody);
+        if (flowDoc && flowDoc.type === "elenko_flow") {
+          const context = {
+            profileId,
+            entryId,
+            profileName: doc.name || profileId,
+            dataset: { ...record },
+            param: "",
+            req,
+          };
+          const draftEdits = req.body && req.body.draftRepeatEdits;
+          if (draftEdits && typeof draftEdits === "object" && !Array.isArray(draftEdits)) {
+            mergeDraftRepeatEditsIntoDataset(context, doc, draftEdits);
+          }
+          await runPipeline(context, flowDoc);
+          return res.json({
+            ok: true,
+            reloadEntry: !!context.reloadEntry,
+            refreshTimedOut: !!context.refreshTimedOut,
+          });
+        }
+      } catch (pipeErr) {
+        console.error("Pipeline error (profile list flow on entry):", pipeErr);
+        return res.status(500).json({ error: pipeErr.message || "Pipeline failed" });
+      }
+      return res.status(404).json({ error: "Flow not found: " + flowIdFromBody });
+    }
     const flowIndex = req.body && typeof req.body.flowIndex === "number" ? req.body.flowIndex : (req.body && typeof req.body.flowIndex === "string" ? parseInt(req.body.flowIndex, 10) : undefined);
     const flowConfigs = Array.isArray(formDoc && formDoc.flowConfigs) ? formDoc.flowConfigs : [];
     const flowConfig = (typeof flowIndex === "number" && flowIndex >= 0 && flowConfigs[flowIndex]) ? flowConfigs[flowIndex] : null;
@@ -16016,16 +16063,36 @@ async function renderViewEntryPage(doc, record, role, formDoc, returnQuery) {
   const fieldBg = theme.fieldBackground || DEFAULT_ENTRY_VIEW_THEME.fieldBackground;
   const layout = formDoc && (formDoc.layout === "grid" || formDoc.layout === "stack") ? formDoc.layout : "table";
   const formCustomCss = formDoc && formDoc.customCss ? formDoc.customCss : "";
-  const flowConfigsArray = Array.isArray(formDoc && formDoc.flowConfigs) && formDoc.flowConfigs.length > 0
-    ? formDoc.flowConfigs
-    : (formDoc && formDoc.flowButtonEnabled ? [{ enabled: true, label: (formDoc.flowButtonLabel && typeof formDoc.flowButtonLabel === "string" && formDoc.flowButtonLabel.trim()) ? formDoc.flowButtonLabel.trim() : "Send to Flow" }] : []);
+  const flowConfigsArray = formDoc
+    ? Array.isArray(formDoc.flowConfigs) && formDoc.flowConfigs.length > 0
+      ? formDoc.flowConfigs
+      : formDoc.flowButtonEnabled
+        ? [
+            {
+              enabled: true,
+              label:
+                formDoc.flowButtonLabel && typeof formDoc.flowButtonLabel === "string" && formDoc.flowButtonLabel.trim()
+                  ? formDoc.flowButtonLabel.trim()
+                  : "Send to Flow",
+            },
+          ]
+        : []
+    : getProfileDefaultEntryViewFlowConfigs(doc).map((c) => ({
+        enabled: true,
+        label: c.label,
+        flowId: c.flowId,
+      }));
   const flowButtonsHtml = flowConfigsArray.map((c, i) => {
     const enabled = c && (c.enabled === true || c.enabled === "true");
     if (!enabled) return "";
     const label = (c && typeof c.label === "string" && c.label.trim()) ? c.label.trim() : "Send to Flow";
-    const hasIndex = Array.isArray(formDoc.flowConfigs) && formDoc.flowConfigs.length > 0;
+    const flowIdAttr =
+      c && typeof c.flowId === "string" && c.flowId.trim()
+        ? ' data-flow-id="' + escapeHtml(c.flowId.trim()) + '"'
+        : "";
+    const hasIndex = !!(formDoc && Array.isArray(formDoc.flowConfigs) && formDoc.flowConfigs.length > 0);
     const dataIndex = hasIndex ? ' data-flow-index="' + i + '"' : "";
-    return '<button type="button" class="btn-flow" data-profile-id="' + escapeHtml(profileId) + '" data-entry-id="' + escapeHtml(entryId) + '"' + dataIndex + '>' + escapeHtml(label) + '</button>';
+    return '<button type="button" class="btn-flow" data-profile-id="' + escapeHtml(profileId) + '" data-entry-id="' + escapeHtml(entryId) + '"' + dataIndex + flowIdAttr + '>' + escapeHtml(label) + '</button>';
   }).join("");
   const hasFlowButtons = flowButtonsHtml.length > 0;
   const formLabel = formDoc && (formDoc.name || formDoc._id) ? String(formDoc.name || formDoc._id) : "";
@@ -16619,7 +16686,7 @@ async function renderViewEntryPage(doc, record, role, formDoc, returnQuery) {
   </div>
   ${hasFlowButtons ? '<div id="flow-msg" class="flow-msg" style="margin-bottom:0.5rem;"></div>' : ""}
   ${contentHtml}
-  ${hasFlowButtons ? "\n  <style>.btn-flow { padding: 0.5rem 1rem; border-radius: 6px; border: none; cursor: pointer; font-size: 0.875rem; background: #238636; color: #fff; }.btn-flow:hover { background: #2ea043; }.btn-flow:disabled { opacity: 0.6; cursor: not-allowed; }.btn-flow-secondary { background: #21262d; }.btn-flow-secondary:hover { background: #30363d; }.flow-msg { margin-top: 0.5rem; font-size: 0.875rem; }.flow-msg.ok { color: #3fb950; }.flow-msg.err { color: #f85149; }</style>\n  <script>\n    (function() {\n      var msgEl = document.getElementById(\"flow-msg\");\n      var entryDraftRepeatRowIndex = " + JSON.stringify(getDraftRepeatRowIndex(record)) + ";\n      document.querySelectorAll(\".entry-flow-actions .btn-flow[data-entry-id]\").forEach(function(btn) {\n        if (btn.id === \"refresh-entry-btn\") return;\n        btn.onclick = function() {\n          var pid = btn.getAttribute(\"data-profile-id\");\n          var eid = btn.getAttribute(\"data-entry-id\");\n          if (!pid || !eid) return;\n          btn.disabled = true;\n          if (msgEl) { msgEl.textContent = \"\"; msgEl.className = \"flow-msg\"; }\n          var body = {};\n          var idx = btn.getAttribute(\"data-flow-index\");\n          if (idx !== null && idx !== \"\") body.flowIndex = parseInt(idx, 10);\n          var draftRow = null;\n          if (typeof entryDraftRepeatRowIndex === \"number\" && entryDraftRepeatRowIndex >= 0) {\n            draftRow = document.querySelector('.entry-repeat-stack-block[data-row-index=\"' + entryDraftRepeatRowIndex + '\"]')\n              || document.querySelector('tr.entry-repeat-row[data-row-index=\"' + entryDraftRepeatRowIndex + '\"]');\n          }\n          if (!draftRow) draftRow = document.querySelector(\".entry-repeat-draft-row\");\n          if (draftRow) {\n            var edits = {};\n            draftRow.querySelectorAll(\".entry-repeat-cell\").forEach(function(el) {\n              var k = el.getAttribute(\"data-col-key\");\n              if (k) edits[k] = el.value != null ? el.value : \"\";\n            });\n            if (Object.keys(edits).length) body.draftRepeatEdits = edits;\n          }\n          var url = \"/api/profile/\" + encodeURIComponent(pid) + \"/entry/\" + encodeURIComponent(eid) + \"/send-to-flow\";\n          fetch(url, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body) })\n            .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })\n            .then(function(o) {\n              if (o.ok && o.data && o.data.reloadEntry) {\n                if (msgEl) { msgEl.textContent = \"Updated — refreshing…\"; msgEl.className = \"flow-msg ok\"; }\n                window.location.reload();\n                return;\n              }\n              if (o.ok && msgEl) {\n                msgEl.textContent = (o.data && o.data.refreshTimedOut)\n                  ? \"Flow finished; entry did not update in time (see flow log).\"\n                  : \"Sent to Flow.\";\n                msgEl.className = (o.data && o.data.refreshTimedOut) ? \"flow-msg err\" : \"flow-msg ok\";\n              } else if (msgEl) { msgEl.textContent = o.data.error || \"Failed\"; msgEl.className = \"flow-msg err\"; }\n              btn.disabled = false;\n            })\n            .catch(function(e) { if (msgEl) { msgEl.textContent = e.message || \"Request failed\"; msgEl.className = \"flow-msg err\"; } btn.disabled = false; });\n        };\n      });\n      var refreshBtn = document.getElementById(\"refresh-entry-btn\");\n      if (refreshBtn) refreshBtn.onclick = function() { window.location.reload(); };\n    })();\n  </script>" : "\n  <script>\n    (function() {\n      var refreshBtn = document.getElementById(\"refresh-entry-btn\");\n      if (refreshBtn) refreshBtn.onclick = function() { window.location.reload(); };\n    })();\n  </script>"}
+  ${hasFlowButtons ? "\n  <style>.btn-flow { padding: 0.5rem 1rem; border-radius: 6px; border: none; cursor: pointer; font-size: 0.875rem; background: #238636; color: #fff; }.btn-flow:hover { background: #2ea043; }.btn-flow:disabled { opacity: 0.6; cursor: not-allowed; }.btn-flow-secondary { background: #21262d; }.btn-flow-secondary:hover { background: #30363d; }.flow-msg { margin-top: 0.5rem; font-size: 0.875rem; }.flow-msg.ok { color: #3fb950; }.flow-msg.err { color: #f85149; }</style>\n  <script>\n    (function() {\n      var msgEl = document.getElementById(\"flow-msg\");\n      var entryDraftRepeatRowIndex = " + JSON.stringify(getDraftRepeatRowIndex(record)) + ";\n      document.querySelectorAll(\".entry-flow-actions .btn-flow[data-entry-id]\").forEach(function(btn) {\n        if (btn.id === \"refresh-entry-btn\") return;\n        btn.onclick = function() {\n          var pid = btn.getAttribute(\"data-profile-id\");\n          var eid = btn.getAttribute(\"data-entry-id\");\n          if (!pid || !eid) return;\n          btn.disabled = true;\n          if (msgEl) { msgEl.textContent = \"\"; msgEl.className = \"flow-msg\"; }\n          var body = {};\n          var idx = btn.getAttribute(\"data-flow-index\");\n          if (idx !== null && idx !== \"\") body.flowIndex = parseInt(idx, 10);\n          var flowIdAttr = btn.getAttribute(\"data-flow-id\");\n          if (flowIdAttr) body.flowId = flowIdAttr;\n          var draftRow = null;\n          if (typeof entryDraftRepeatRowIndex === \"number\" && entryDraftRepeatRowIndex >= 0) {\n            draftRow = document.querySelector('.entry-repeat-stack-block[data-row-index=\"' + entryDraftRepeatRowIndex + '\"]')\n              || document.querySelector('tr.entry-repeat-row[data-row-index=\"' + entryDraftRepeatRowIndex + '\"]');\n          }\n          if (!draftRow) draftRow = document.querySelector(\".entry-repeat-draft-row\");\n          if (draftRow) {\n            var edits = {};\n            draftRow.querySelectorAll(\".entry-repeat-cell\").forEach(function(el) {\n              var k = el.getAttribute(\"data-col-key\");\n              if (k) edits[k] = el.value != null ? el.value : \"\";\n            });\n            if (Object.keys(edits).length) body.draftRepeatEdits = edits;\n          }\n          var url = \"/api/profile/\" + encodeURIComponent(pid) + \"/entry/\" + encodeURIComponent(eid) + \"/send-to-flow\";\n          fetch(url, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body) })\n            .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })\n            .then(function(o) {\n              if (o.ok && o.data && o.data.reloadEntry) {\n                if (msgEl) { msgEl.textContent = \"Updated — refreshing…\"; msgEl.className = \"flow-msg ok\"; }\n                window.location.reload();\n                return;\n              }\n              if (o.ok && msgEl) {\n                msgEl.textContent = (o.data && o.data.refreshTimedOut)\n                  ? \"Flow finished; entry did not update in time (see flow log).\"\n                  : \"Sent to Flow.\";\n                msgEl.className = (o.data && o.data.refreshTimedOut) ? \"flow-msg err\" : \"flow-msg ok\";\n              } else if (msgEl) { msgEl.textContent = o.data.error || \"Failed\"; msgEl.className = \"flow-msg err\"; }\n              btn.disabled = false;\n            })\n            .catch(function(e) { if (msgEl) { msgEl.textContent = e.message || \"Request failed\"; msgEl.className = \"flow-msg err\"; } btn.disabled = false; });\n        };\n      });\n      var refreshBtn = document.getElementById(\"refresh-entry-btn\");\n      if (refreshBtn) refreshBtn.onclick = function() { window.location.reload(); };\n    })();\n  </script>" : "\n  <script>\n    (function() {\n      var refreshBtn = document.getElementById(\"refresh-entry-btn\");\n      if (refreshBtn) refreshBtn.onclick = function() { window.location.reload(); };\n    })();\n  </script>"}
   <script>
     (function() {
       document.querySelectorAll('.linked-query-load-btn').forEach(function(btn) {
@@ -24461,7 +24528,7 @@ function renderEditProfilePage(doc, forms = [], appUi, keyFileUsers = [], flows 
     <p class="sub" style="margin-top:0.25rem;">Text shown on the import button in the database view.</p>
     <input type="text" id="infoImportButtonTitle" name="infoImportButtonTitle" placeholder="e.g. Import from Guardian" value="${escapeHtml(infoImportButtonTitle)}">
     <label style="margin-top:1.5rem;">Database list flow buttons</label>
-    <p class="sub" style="margin-top:0.25rem;">Each button can stay visible in the top bar or appear only in <strong>Select entries</strong> mode. With no tick on that option, the flow runs at profile level when nothing is selected (e.g. federation sync). A warning is shown when more than 10 entries are selected.</p>
+    <p class="sub" style="margin-top:0.25rem;">Each button can stay visible in the top bar or appear only in <strong>Select entries</strong> mode. With no tick on that option, the flow runs at profile level when nothing is selected (e.g. federation sync). A warning is shown when more than 10 entries are selected. Tick <strong>Show in default Single Entry view</strong> to also show the button on the built-in read-only entry page when no entry view form is linked to this database (custom entry forms use their own flow buttons).</p>
     <div id="list-flow-configs" style="margin-top:0.5rem;"></div>
     <button type="button" class="btn btn-secondary" id="add-list-flow-btn" style="margin-top:0.5rem;">Add flow button</button>
     <label for="entriesPageSize" style="margin-top:0.75rem;">Entries per page</label>
@@ -24736,6 +24803,7 @@ function renderEditProfilePage(doc, forms = [], appUi, keyFileUsers = [], flows 
       const label = cfg && cfg.label ? cfg.label : '';
       const enabled = !cfg || cfg.enabled !== false;
       const showOnlyWhenSelect = !cfg || cfg.showOnlyWhenSelect !== false;
+      const showInDefaultEntryView = !!(cfg && (cfg.showInDefaultEntryView === true || cfg.showInDefaultEntryView === 'true'));
       let flowOpts = '<option value="">— Choose flow —</option>';
       allFlows.forEach(function(f) {
         flowOpts += '<option value="' + esc(f.id) + '"' + (flowId === f.id ? ' selected' : '') + '>' + esc(f.name || f.id) + '</option>';
@@ -24751,6 +24819,7 @@ function renderEditProfilePage(doc, forms = [], appUi, keyFileUsers = [], flows 
         '<input type="text" class="list-flow-label" placeholder="Button label" value="' + esc(label) + '" style="min-width:10rem;">' +
         '<label style="display:flex;align-items:center;gap:0.35rem;margin:0;white-space:nowrap;"><input type="checkbox" class="list-flow-enabled"' + (enabled ? ' checked' : '') + ' style="width:auto;"> Enabled</label>' +
         '<label style="display:flex;align-items:center;gap:0.35rem;margin:0;white-space:nowrap;font-size:0.85rem;"><input type="checkbox" class="list-flow-select-only"' + (showOnlyWhenSelect ? ' checked' : '') + ' style="width:auto;"> Show only when Select entries is active</label>' +
+        '<label style="display:flex;align-items:center;gap:0.35rem;margin:0;white-space:nowrap;font-size:0.85rem;"><input type="checkbox" class="list-flow-default-entry"' + (showInDefaultEntryView ? ' checked' : '') + ' style="width:auto;"> Show in default Single Entry view</label>' +
         '<button type="button" class="btn btn-remove" aria-label="Remove" title="Remove">✕</button>';
       row.querySelector('.btn-remove').onclick = function() { row.remove(); };
       listFlowConfigsEl.appendChild(row);
@@ -24989,11 +25058,13 @@ function renderEditProfilePage(doc, forms = [], appUi, keyFileUsers = [], flows 
               var labelIn = row.querySelector('.list-flow-label');
               var enabledCb = row.querySelector('.list-flow-enabled');
               var selectOnlyCb = row.querySelector('.list-flow-select-only');
+              var defaultEntryCb = row.querySelector('.list-flow-default-entry');
               return {
                 flowId: flowSel ? flowSel.value.trim() : '',
                 label: labelIn ? labelIn.value.trim() : '',
                 enabled: !!(enabledCb && enabledCb.checked),
-                showOnlyWhenSelect: !!(selectOnlyCb && selectOnlyCb.checked)
+                showOnlyWhenSelect: !!(selectOnlyCb && selectOnlyCb.checked),
+                showInDefaultEntryView: !!(defaultEntryCb && defaultEntryCb.checked)
               };
             }).filter(function(cfg) { return cfg.flowId; }),
             entriesPageSize: (document.getElementById('entriesPageSize') && document.getElementById('entriesPageSize').value) || '${ENTRIES_PAGE_SIZE}',
