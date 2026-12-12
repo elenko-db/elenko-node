@@ -1,4 +1,5 @@
 const path = require("path");
+require("./ensureLocalEnv")();
 require("dotenv").config({ path: path.join(__dirname, ".env"), override: true });
 const crypto = require("crypto");
 const { Worker } = require("worker_threads");
@@ -6660,6 +6661,15 @@ function isSessionInactivityExemptPath(reqPath) {
   const p = typeof reqPath === "string" ? reqPath : "";
   if (p === "/login" || p === "/logout") return true;
   if (p === "/setup" || p === "/setup/change-couchdb-password") return true;
+  if (p === "/account/initial-setup") return true;
+  return false;
+}
+
+function isInitialAdminSetupExemptPath(reqPath) {
+  const p = typeof reqPath === "string" ? reqPath : "";
+  if (p === "/logout") return true;
+  if (p === "/account/initial-setup") return true;
+  if (p === "/account/users/keyfile-download") return true;
   return false;
 }
 
@@ -8293,6 +8303,11 @@ function userKeyFileRegistered(userDoc) {
   return !!(userDoc && userDoc.keyFile && userDoc.keyFile.registered === true);
 }
 
+/** Seeded admin must change password and register a key file before using the app. */
+function userMustCompleteInitialSetup(userDoc) {
+  return !!(userDoc && userDoc.mustCompleteSetup === true);
+}
+
 function userEnforceKeyLogin(userDoc) {
   return !!(userDoc && userDoc.enforceKeyLogin === true);
 }
@@ -9076,16 +9091,18 @@ function loginKeyFileParser(req, res, next) {
 function applyKeyFileToSession(req, userDoc, uploadedBuffer) {
   const registered = userKeyFileRegistered(userDoc);
   const enforce = isKeyLoginEnforcedForUser(userDoc);
+  const skipKeyEnforcement = userMustCompleteInitialSetup(userDoc);
   req.session.keyFileRegistered = registered;
   req.session.enforceKeyLogin = enforce;
   req.session.keyFileUnlocked = false;
+  req.session.mustCompleteSetup = skipKeyEnforcement;
   clearUserMasterKey(req.sessionID);
 
   if (!registered) {
     if (uploadedBuffer && uploadedBuffer.length > 0) {
       return { ok: false, error: "This user has no registered key file" };
     }
-    if (enforce) {
+    if (enforce && !skipKeyEnforcement) {
       return {
         ok: false,
         error: "A key file is required for this account. Contact an administrator to register one.",
@@ -9505,8 +9522,9 @@ async function initCouch(options) {
         passwordHash: hash,
         salt,
         role: "admin",
+        mustCompleteSetup: true,
       });
-      console.log("Seeded admin user (username: admin, password: admin).");
+      console.log("Seeded admin user (username: admin, password: admin). Complete initial setup after first sign-in.");
     }
   } catch (e) {
     console.warn("User seed skip:", e.message);
@@ -9995,7 +10013,11 @@ app.post("/login", loginKeyFileParser, async (req, res) => {
       username: user.username,
       role: req.session.role,
       keyFileUnlocked: !!req.session.keyFileUnlocked,
+      initialSetup: userMustCompleteInitialSetup(user),
     });
+    if (userMustCompleteInitialSetup(user)) {
+      return res.redirect("/account/initial-setup");
+    }
     return res.redirect("/?fresh=1");
   } catch (err) {
     console.error("Login error:", err);
@@ -10212,6 +10234,34 @@ async function hydrateKeyFileSession(req, res, next) {
 
 app.use(hydrateKeyFileSession);
 
+async function enforceInitialAdminSetup(req, res, next) {
+  if (!req.session || !req.session.user || !db) return next();
+  if (isInitialAdminSetupExemptPath(req.path)) return next();
+  try {
+    const result = await db.find({
+      selector: { type: "elenko_user", username: req.session.user },
+      limit: 1,
+    });
+    const user = result.docs && result.docs[0];
+    if (!userMustCompleteInitialSetup(user)) {
+      req.session.mustCompleteSetup = false;
+      return next();
+    }
+    req.session.mustCompleteSetup = true;
+    if (wantsJsonApiResponse(req)) {
+      return res.status(403).json({
+        error: "Complete initial setup first (password and key file).",
+        code: "initial_setup_required",
+      });
+    }
+    return res.redirect("/account/initial-setup");
+  } catch (err) {
+    return next(err);
+  }
+}
+
+app.use(enforceInitialAdminSetup);
+
 const ELENKO_SERVER_BUILD_ID = "2026-11-10-unlinked-profiles";
 
 async function sendUnlinkedProfilesPage(res) {
@@ -10311,6 +10361,82 @@ app.post("/api/profiles/:id/link-to-start-layout", requireAdmin, async (req, res
     if (err?.statusCode === 404) return res.status(404).json({ error: "Profile not found" });
     console.error("link-to-start-layout:", err);
     res.status(500).json({ error: err.message || "Failed" });
+  }
+});
+
+app.get("/account/initial-setup", async (req, res) => {
+  const username = req.session && req.session.user;
+  if (!username) return res.redirect("/login");
+  try {
+    const result = await db.find({ selector: { type: "elenko_user", username }, limit: 1 });
+    const user = result.docs && result.docs[0];
+    if (!user || !userMustCompleteInitialSetup(user)) {
+      return res.redirect("/");
+    }
+    const appUi = await getAppUiConfig();
+    const csrf = getClientCsrfToken(req);
+    res
+      .set("Content-Type", "text/html; charset=utf-8")
+      .send(renderInitialAdminSetupPage(null, appUi, csrf));
+  } catch (err) {
+    console.error("Initial setup page error:", err);
+    res.status(500).send(renderErrorPage(err.message));
+  }
+});
+
+app.post("/account/initial-setup", async (req, res) => {
+  const username = req.session && req.session.user;
+  if (!username) return res.redirect("/login");
+  const appUi = await getAppUiConfig();
+  const csrf = getClientCsrfToken(req);
+  const newPass = (req.body && req.body.newPassword) || "";
+  const confirm = (req.body && req.body.confirmPassword) || "";
+  const fail = (msg) =>
+    res
+      .set("Content-Type", "text/html; charset=utf-8")
+      .send(renderInitialAdminSetupPage(msg, appUi, csrf));
+  if (!newPass) return fail("New password is required.");
+  if (newPass !== confirm) return fail("New password and confirmation do not match.");
+  if (String(newPass) === "admin") {
+    return fail("Choose a password other than the default “admin”.");
+  }
+  try {
+    const result = await db.find({ selector: { type: "elenko_user", username }, limit: 1 });
+    const user = result.docs && result.docs[0];
+    if (!user || !userMustCompleteInitialSetup(user)) {
+      return res.redirect("/");
+    }
+    if (verifyPassword(newPass, user.passwordHash, user.salt)) {
+      return fail("New password must be different from your current password.");
+    }
+    const policy = validateUserPassword(newPass, { username });
+    if (!policy.ok) return fail(policy.error);
+    const { hash, salt } = hashPassword(newPass);
+    user.passwordHash = hash;
+    user.salt = salt;
+    const masterKey = crypto.randomBytes(ELNK_MASTER_KEY_LEN);
+    const built = buildKeyFileRegistrationFromMasterKey(masterKey);
+    user.keyFile = built.keyFile;
+    delete user.mustCompleteSetup;
+    await db.insert(user);
+    setUserMasterKey(req.sessionID, masterKey);
+    req.session.mustCompleteSetup = false;
+    req.session.keyFileRegistered = true;
+    req.session.keyFileUnlocked = true;
+    req.session.enforceKeyLogin = isKeyLoginEnforcedForUser(user);
+    const token = storeKeyFileDownloadToken(username, built.blob);
+    sendFlowMessage("auth.initialSetupComplete", { username });
+    return res
+      .set("Content-Type", "text/html; charset=utf-8")
+      .send(
+        renderKeyFileDownloadPage(keyFileDownloadFilename(username), token, {
+          continueHref: "/?fresh=1",
+          continueLabel: "Continue to Elenko",
+        })
+      );
+  } catch (err) {
+    console.error("Initial setup error:", err);
+    return fail("An error occurred. Please try again.");
   }
 });
 
@@ -27505,9 +27631,64 @@ function renderManageUsersPage(users, currentUsername, appUi) {
 </html>`;
 }
 
-function renderKeyFileDownloadPage(filename, token) {
+function renderInitialAdminSetupPage(errorMessage, appUi, csrfToken) {
+  const theme = normalizeAppTheme(appUi && appUi.theme);
+  const themeVars = getAppThemeVars(theme);
+  const err = errorMessage ? `<p class="login-err">${escapeHtml(errorMessage)}</p>` : "";
+  const csrfField = csrfHiddenInputField(csrfToken);
+  const pwHint = escapeHtml(getUserPasswordPolicyHint());
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  ${FAVICON_LINKS}
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Elenko – Initial setup</title>
+  <style>
+    ${themeVars}
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; background: var(--app-bg, #0f1419); color: var(--app-text, #e6edf3); max-width: 32rem; }
+    h1 { font-weight: 600; margin-bottom: 0.5rem; }
+    .sub { color: var(--app-label, #8b949e); margin-bottom: 1rem; line-height: 1.5; }
+    label { display: block; margin-top: 1rem; margin-bottom: 0.25rem; color: var(--app-label, #8b949e); }
+    input[type="password"] { width: 100%; padding: 0.5rem; background: var(--app-table-bg, #161b22); border: 1px solid var(--app-table-border, #30363d); border-radius: 6px; color: var(--app-text, #e6edf3); font-size: 1rem; }
+    input:focus { outline: none; border-color: var(--app-link, #58a6ff); }
+    .btn { width: 100%; padding: 0.5rem 1rem; border-radius: 6px; border: none; cursor: pointer; font-size: 1rem; margin-top: 1rem; background: #238636; color: #fff; }
+    .btn:hover { background: #2ea043; }
+    .login-err { color: #f85149; margin-top: 1rem; }
+    .warn { background: #3d2e00; color: #f0c040; padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0; line-height: 1.5; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>Initial administrator setup</h1>
+  <p class="sub">Sign-in succeeded. Before you use Elenko, set a new password for this account and create your <strong>.key</strong> file. You will download the key file on the next screen; store it safely. Later sign-ins can require this file depending on your application settings.</p>
+  <div class="warn">You cannot browse the app until this step is finished. Sign out from the login page if you need to abort.</div>
+  ${err}
+  <form method="post" action="/account/initial-setup">
+    ${csrfField}
+    <label for="newPassword">New password</label>
+    <input type="password" id="newPassword" name="newPassword" required autofocus autocomplete="new-password">
+    <p class="sub" style="margin-top:0.25rem;">${pwHint}</p>
+    <label for="confirmPassword">Confirm new password</label>
+    <input type="password" id="confirmPassword" name="confirmPassword" required autocomplete="new-password">
+    <button type="submit" class="btn">Set password and create key file</button>
+  </form>
+  <p class="sub" style="margin-top:1.25rem;"><a href="/logout">Sign out</a></p>
+</body>
+</html>`;
+}
+
+function renderKeyFileDownloadPage(filename, token, options) {
   const safeName = escapeHtml(filename || "elenko-user.key");
   const safeToken = escapeHtml(token || "");
+  const continueHref =
+    options && typeof options.continueHref === "string" && options.continueHref.trim()
+      ? options.continueHref.trim()
+      : "/account/users";
+  const continueLabel =
+    options && typeof options.continueLabel === "string" && options.continueLabel.trim()
+      ? options.continueLabel.trim()
+      : "← Manage users";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -27530,7 +27711,7 @@ function renderKeyFileDownloadPage(filename, token) {
   <p>File: <strong>${safeName}</strong></p>
   <div class="warn">Store this file in a safe place. It cannot be recovered if lost. Anyone with this file and your password can access encrypted databases (when enabled). Regenerating a key invalidates the previous file on this instance; encrypted databases (future) need the key that was used to encrypt them.</div>
   <p><a class="btn" href="/account/users/keyfile-download?token=${safeToken}&amp;download=1">Download ${safeName}</a></p>
-  <p><a class="muted" href="/account/users">← Manage users</a></p>
+  <p><a class="muted" href="${escapeHtml(continueHref)}">${escapeHtml(continueLabel)}</a></p>
 </body>
 </html>`;
 }

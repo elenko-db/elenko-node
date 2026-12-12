@@ -4,8 +4,10 @@ FROM node:20-bookworm-slim
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY package*.json ensureLocalEnv.js ./
+ENV NODE_ENV=production
 RUN npm install --omit=dev
+ENV NODE_ENV=
 
 COPY . .
 EXPOSE 3000

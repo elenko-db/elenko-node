@@ -4,8 +4,10 @@
   "description": "Elenko – Node.js app with CouchDB, profiles for Elenko databases",
   "main": "server.js",
   "scripts": {
+    "setup-env": "node ensureLocalEnv.js",
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "postinstall": "node ensureLocalEnv.js"
   },
   "engines": {
     "node": ">=18"
