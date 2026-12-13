@@ -6,16 +6,65 @@ A description of the project with screenshots and an architecture overview can b
 
 ## Quick start
 
+### First install with Docker
+
+Clone the repository, build the app image, and start **both** services (`couchdb` and `app`):
+
+```shell
+git clone https://github.com/elenko-db/elenko-node.git
+cd ./elenko-node
+docker compose build --no-cache app
+docker compose up
+```
+
+Open **http://localhost:3000** in your browser (you may be redirected to `/setup` or `/login`).
+
+**Two different `admin` accounts**
+
+| | CouchDB | Elenko (application login) |
+| --- | --- | --- |
+| Default on a **new** data volume | user `admin`, password `admin` | user `admin`, password `admin` |
+| Purpose | Database server | User account stored in CouchDB |
+
+They are not the same password after setup: you set each one in its own step below.
+
+**1. CouchDB administrator password** (if prompted at `/setup`)
+
+- On a new CouchDB volume, the current CouchDB password is **`admin`**.
+- Change it from **`admin`** to a strong password you choose.
+- This is the CouchDB server user, not your Elenko login.
+
+**2. Elenko administrator (first application login)**
+
+- Sign in with **`admin`** / **`admin`** (no key file on this first login).
+- Complete **Initial administrator setup**: set a **new Elenko password** for `admin` and **download** **`elenko-admin.key`**.
+- Store the `.key` file safely. Later sign-ins usually require **username + Elenko password + this key file** (key-based login is on by default).
+
+**Endpoints**
+
+- **App:** `http://localhost:3000`
+- **CouchDB / Fauxton:** `http://localhost:5984` (CouchDB credentials from step 1)
+
+**Reset to an empty slate** (deletes all CouchDB data and Elenko content for this compose project):
+
+```shell
+docker compose down -v
+```
+
+Then run `docker compose up --build` again and repeat the setup steps above.
+
+**Notes**
+
+- Run **`docker compose up`** (not only `docker build`) so CouchDB starts too. The app container uses host name **`couchdb`**, not `127.0.0.1`.
+- CouchDB data lives in a Docker volume (`<project>_couchdb_data`). Reinstalling in another folder with the **same** project name reuses that volume (existing passwords and keys). Use a new folder name or `docker compose down -v` for a truly fresh install.
+- Only one stack can use container name **`elenko-couchdb`** and host port **5984** at a time.
+- If you see `ECONNREFUSED 127.0.0.1:5984`, pull the latest code and run `docker compose build --no-cache app` again.
+
+Shorthand after you already have a clone:
+
 ```shell
 docker compose up --build
 ```
-
-Use **`docker compose up --build`** (both `couchdb` and `app` services). The app container talks to CouchDB at host name **`couchdb`**, not `127.0.0.1`. If you see `ECONNREFUSED 127.0.0.1:5984` inside Docker, rebuild the app image after pulling updates (older builds loaded `.env` in a way that overwrote Compose’s `COUCHDB_URL`).
-
-- **App (start page):** `http://localhost:3000`
-- **CouchDB:** `http://localhost:5984` (user: `admin`, password: `admin`)
-
-**CouchDB `admin` / `admin`** applies only when the CouchDB data volume is **new** (first `docker compose up`). `COUCHDB_PASSWORD` in `docker-compose.yml` is read on first init only; data lives in the `couchdb_data` volume. A second clone in another directory uses a **different** volume (different compose project name) and gets a fresh `admin` / `admin`—unless you already have another stack bound to port **5984** / container name **`elenko-couchdb`** (only one can run). The **Elenko login** user `admin` / `admin` is separate (application account stored in CouchDB) and is seeded when the app first connects successfully.
 
 ### Optional: HTTPS with Caddy (server.elenko.eu)
 
@@ -71,6 +120,8 @@ The application is protected by a simple login system with **users stored in Cou
   - **Password**: `admin`
   - **Role**: `admin`
 - Passwords are stored as PBKDF2 hashes with a per-user salt (not in plain text).
+- The seeded admin must complete **Initial administrator setup** (new password and **`elenko-admin.key`** download) before using the app; see [First install with Docker](#first-install-with-docker).
+- By default, **key-based login** is required for sign-in once a key file is registered (`elenko-username.key`).
 
 ### Roles
 
@@ -89,7 +140,8 @@ The application is protected by a simple login system with **users stored in Cou
 ### Login URLs
 
 - **Login**: `GET /login`  
-  - Form fields: `username`, `password`
+  - Form fields: `username`, `password`, optional **key file** (required after initial setup when key enforcement applies)
+- **Initial admin setup**: `GET /account/initial-setup` (after first successful login as seeded `admin`)
 - **Logout**: `GET /logout`
 - **Change password** (logged-in users): `GET /account/change-password`
 - **Create user** (admins only): `GET /account/users/create`
