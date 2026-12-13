@@ -31,14 +31,36 @@ function readSessionSecretFromFileContent(content) {
   return trimmed;
 }
 
-function upsertSessionSecretLine(content, secret) {
+function upsertEnvLine(content, key, value) {
   let text = String(content || "");
-  const line = `SESSION_SECRET=${secret}`;
-  if (/^SESSION_SECRET=/m.test(text)) {
-    return text.replace(/^SESSION_SECRET=.*$/m, line);
-  }
+  const line = `${key}=${value}`;
+  const re = new RegExp(`^${key}=.*$`, "m");
+  if (re.test(text)) return text.replace(re, line);
   if (text.length && !text.endsWith("\n")) text += "\n";
   return text + line + "\n";
+}
+
+function upsertSessionSecretLine(content, secret) {
+  return upsertEnvLine(content, "SESSION_SECRET", secret);
+}
+
+/** When Compose/install inject COUCHDB_URL, mirror it into .env before dotenv runs (legacy override: true). */
+function syncInjectedCouchDbUrl() {
+  const injected = process.env.COUCHDB_URL;
+  if (injected == null || String(injected).trim() === "") return false;
+  const trimmed = String(injected).trim();
+  let content = "";
+  if (fs.existsSync(ENV_PATH)) {
+    content = fs.readFileSync(ENV_PATH, "utf8");
+  } else if (fs.existsSync(EXAMPLE_PATH)) {
+    content = fs.readFileSync(EXAMPLE_PATH, "utf8");
+  }
+  const m = /^COUCHDB_URL=(.*)$/m.exec(content);
+  const fileVal = m ? String(m[1]).trim() : "";
+  if (fileVal === trimmed) return false;
+  fs.writeFileSync(ENV_PATH, upsertEnvLine(content, "COUCHDB_URL", trimmed), "utf8");
+  console.log("Elenko: synced COUCHDB_URL from environment into .env (Docker Compose / install).");
+  return true;
 }
 
 function shouldAutoCreateSessionSecret() {
@@ -56,12 +78,15 @@ function ensureLocalEnv() {
   if (process.env.CI && /^(1|true|yes)$/i.test(String(process.env.CI).trim())) {
     return { created: false, updated: false };
   }
-  if (!shouldAutoCreateSessionSecret()) return { created: false, updated: false };
+  const couchSynced = syncInjectedCouchDbUrl();
+  if (!shouldAutoCreateSessionSecret()) {
+    return { created: false, updated: couchSynced };
+  }
 
   if (fs.existsSync(ENV_PATH)) {
     const content = fs.readFileSync(ENV_PATH, "utf8");
     if (readSessionSecretFromFileContent(content)) {
-      return { created: false, updated: false };
+      return { created: false, updated: couchSynced };
     }
     const secret = generateSessionSecret();
     fs.writeFileSync(ENV_PATH, upsertSessionSecretLine(content, secret), "utf8");
@@ -70,8 +95,13 @@ function ensureLocalEnv() {
   }
 
   let template = "";
-  if (fs.existsSync(EXAMPLE_PATH)) {
+  if (fs.existsSync(ENV_PATH)) {
+    template = fs.readFileSync(ENV_PATH, "utf8");
+  } else if (fs.existsSync(EXAMPLE_PATH)) {
     template = fs.readFileSync(EXAMPLE_PATH, "utf8");
+  }
+  if (process.env.COUCHDB_URL && String(process.env.COUCHDB_URL).trim() !== "") {
+    template = upsertEnvLine(template, "COUCHDB_URL", String(process.env.COUCHDB_URL).trim());
   }
   const secret = generateSessionSecret();
   fs.writeFileSync(ENV_PATH, upsertSessionSecretLine(template, secret), "utf8");

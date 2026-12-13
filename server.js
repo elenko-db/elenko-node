@@ -1,6 +1,8 @@
 const path = require("path");
 require("./ensureLocalEnv")();
-require("dotenv").config({ path: path.join(__dirname, ".env"), override: true });
+// Do not override process.env: Docker Compose / install scripts set COUCHDB_URL etc.;
+// a .env from postinstall must not replace http://couchdb:5984 with 127.0.0.1 inside a container.
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 const crypto = require("crypto");
 const { Worker } = require("worker_threads");
 const fs = require("fs");

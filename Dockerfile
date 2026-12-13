@@ -6,7 +6,8 @@ WORKDIR /app
 
 COPY package*.json ensureLocalEnv.js ./
 ENV NODE_ENV=production
-RUN npm install --omit=dev
+# Skip postinstall .env (install/.env.example uses 127.0.0.1; in-container CouchDB is host "couchdb").
+RUN CI=1 npm install --omit=dev
 ENV NODE_ENV=
 
 COPY . .

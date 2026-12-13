@@ -10,8 +10,12 @@ A description of the project with screenshots and an architecture overview can b
 docker compose up --build
 ```
 
+Use **`docker compose up --build`** (both `couchdb` and `app` services). The app container talks to CouchDB at host name **`couchdb`**, not `127.0.0.1`. If you see `ECONNREFUSED 127.0.0.1:5984` inside Docker, rebuild the app image after pulling updates (older builds loaded `.env` in a way that overwrote Compose’s `COUCHDB_URL`).
+
 - **App (start page):** `http://localhost:3000`
 - **CouchDB:** `http://localhost:5984` (user: `admin`, password: `admin`)
+
+**CouchDB `admin` / `admin`** applies only when the CouchDB data volume is **new** (first `docker compose up`). `COUCHDB_PASSWORD` in `docker-compose.yml` is read on first init only; data lives in the `couchdb_data` volume. A second clone in another directory uses a **different** volume (different compose project name) and gets a fresh `admin` / `admin`—unless you already have another stack bound to port **5984** / container name **`elenko-couchdb`** (only one can run). The **Elenko login** user `admin` / `admin` is separate (application account stored in CouchDB) and is seeded when the app first connects successfully.
 
 ### Optional: HTTPS with Caddy (server.elenko.eu)
 
