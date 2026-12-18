@@ -618,7 +618,17 @@ function normalizeEntryFieldType(raw) {
   if (s === "image") return "image";
   if (s === "chart") return "chart";
   if (s === "repeat") return "repeat";
+  if (s === "boolean") return "boolean";
   return "text";
+}
+
+/**
+ * Boolean field type: stored as "true" / "false". Older or imported values such as "1", "yes",
+ * "on" (any case) also count as ticked; anything else (incl. empty / unset) is unticked.
+ */
+function isBooleanFieldTrue(value) {
+  const s = value == null ? "" : String(value).trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes" || s === "on";
 }
 
 function normalizeRepeatSubFieldType(raw) {
@@ -2834,31 +2844,54 @@ async function runFlowRefreshStep(dbInstance, context, stepIndex, param) {
 
 /**
  * Delete up to PURGE_OLD_MAX_DELETE elenko_record docs in profile with createdAt strictly before cutoff.
+ * Optional `entryFilter(record)` (e.g. the timer Param filter `protect!=true`): records for which it
+ * returns false are kept. This step is profile-wide (not limited to the current entry), so the filter
+ * must be applied here, otherwise one matching entry would purge protected ones too.
  */
-async function purgeOldEntriesInProfile(dbInstance, profileId, parsed, stepIndex) {
+async function purgeOldEntriesInProfile(dbInstance, profileId, parsed, stepIndex, entryFilter = null) {
   const pid = (profileId != null ? String(profileId) : "").trim();
-  const emptyResult = { deleted: 0, capped: false };
+  const emptyResult = { deleted: 0, capped: false, keptByFilter: 0 };
   if (!pid || !dbInstance || !parsed) return emptyResult;
   const cutoffIso = new Date(Date.now() - parsed.ageMs).toISOString();
+  const hasFilter = typeof entryFilter === "function";
   let deleted = 0;
   let capped = false;
+  let keptByFilter = 0;
   try {
-    const result = await dbInstance.find({
-      selector: {
-        type: "elenko_record",
-        profileId: pid,
-        createdAt: { $lt: cutoffIso },
-      },
-      limit: PURGE_OLD_MAX_DELETE + 1,
-      fields: ["_id", "_rev", "type", "profileId", "createdAt"],
-    });
-    let docs = result.docs || [];
-    if (docs.length > PURGE_OLD_MAX_DELETE) {
-      capped = true;
-      docs = docs.slice(0, PURGE_OLD_MAX_DELETE);
+    const toDelete = [];
+    const BATCH = PURGE_OLD_MAX_DELETE + 1;
+    let bookmark;
+    for (;;) {
+      const findOpts = {
+        selector: {
+          type: "elenko_record",
+          profileId: pid,
+          createdAt: { $lt: cutoffIso },
+        },
+        limit: BATCH,
+      };
+      // Without a filter only ids are needed; with a filter, full docs (field names matched case-insensitively).
+      if (!hasFilter) findOpts.fields = ["_id", "_rev", "type", "profileId", "createdAt"];
+      if (bookmark) findOpts.bookmark = bookmark;
+      const result = await dbInstance.find(findOpts);
+      const batch = result.docs || [];
+      for (const doc of batch) {
+        if (!doc || doc.type !== "elenko_record" || doc.profileId !== pid || !doc._id || !doc._rev) continue;
+        if (hasFilter && !entryFilter(doc)) {
+          keptByFilter++;
+          continue;
+        }
+        toDelete.push(doc);
+      }
+      if (toDelete.length > PURGE_OLD_MAX_DELETE) {
+        capped = true;
+        toDelete.length = PURGE_OLD_MAX_DELETE;
+        break;
+      }
+      if (batch.length < BATCH || !result.bookmark) break;
+      bookmark = result.bookmark;
     }
-    for (const doc of docs) {
-      if (!doc || doc.type !== "elenko_record" || doc.profileId !== pid || !doc._id || !doc._rev) continue;
+    for (const doc of toDelete) {
       try {
         await dbInstance.destroy(doc._id, doc._rev);
         deleted++;
@@ -2875,8 +2908,9 @@ async function purgeOldEntriesInProfile(dbInstance, profileId, parsed, stepIndex
       deleted,
       capped,
       maxPerRun: PURGE_OLD_MAX_DELETE,
+      ...(hasFilter ? { keptByFilter } : {}),
     });
-    return { deleted, capped };
+    return { deleted, capped, keptByFilter };
   } catch (e) {
     sendFlowMessage("flow.purgeOldError", {
       stepIndex,
@@ -3352,8 +3386,114 @@ async function collectProfileEntryIds(profileId, profileDoc, searchQuery = "") {
 }
 
 /**
+ * Parse an elenko_timer Param into an entry filter.
+ * Syntax: `Field=value`, `Field!=value` (also `==`, `<>`), conditions joined with `&&`.
+ * Field and value may be quoted ("..." or '...'); unquoted values run up to the next `&&`.
+ * Example: `"Protect"!="true"` or `Protect!=true && Status=open`.
+ * Returns [] for an empty Param (no filter); throws Error on invalid syntax.
+ * @returns {{ field: string, op: "=" | "!=", value: string }[]}
+ */
+function parseTimerEntryFilter(param) {
+  const s = typeof param === "string" ? param.trim() : "";
+  const conditions = [];
+  if (!s) return conditions;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < s.length && /\s/.test(s[pos])) pos++;
+  };
+  const readQuoted = () => {
+    const q = s[pos];
+    const end = s.indexOf(q, pos + 1);
+    if (end < 0) throw new Error(`Unterminated quote at position ${pos + 1}`);
+    const text = s.slice(pos + 1, end);
+    pos = end + 1;
+    return text;
+  };
+  for (;;) {
+    skipWs();
+    let field;
+    if (s[pos] === '"' || s[pos] === "'") {
+      field = readQuoted().trim();
+      // e.g. `"protect!"="true"`: the operator slipped inside the quotes. Reject instead of
+      // silently comparing a non-existent field.
+      if (/[=!<>&]/.test(field)) {
+        const bare = field.replace(/[=!<>&]+$/, "").trim() || "field";
+        throw new Error(
+          `Field name "${field}" contains an operator character; put the operator outside the quotes, e.g. "${bare}"!="value"`
+        );
+      }
+    } else {
+      const start = pos;
+      while (pos < s.length && !/[\s=!<>&]/.test(s[pos])) pos++;
+      field = s.slice(start, pos);
+    }
+    if (!field) throw new Error(`Missing field name at position ${pos + 1}`);
+    skipWs();
+    let op;
+    if (s.startsWith("!=", pos) || s.startsWith("<>", pos)) {
+      op = "!=";
+      pos += 2;
+    } else if (s.startsWith("==", pos)) {
+      op = "=";
+      pos += 2;
+    } else if (s[pos] === "=") {
+      op = "=";
+      pos += 1;
+    } else {
+      throw new Error(`Expected =, == or != after "${field}"`);
+    }
+    skipWs();
+    let value;
+    if (s[pos] === '"' || s[pos] === "'") {
+      value = readQuoted();
+    } else {
+      const amp = s.indexOf("&&", pos);
+      const end = amp < 0 ? s.length : amp;
+      value = s.slice(pos, end).trim();
+      pos = end;
+    }
+    conditions.push({ field, op, value: value.trim() });
+    skipWs();
+    if (pos >= s.length) break;
+    if (!s.startsWith("&&", pos)) throw new Error(`Expected && at position ${pos + 1}`);
+    pos += 2;
+  }
+  return conditions;
+}
+
+/**
+ * Normalized (trimmed, lower-case) field value for timer filter comparison; missing = "".
+ * Field name match is exact first, then case-insensitive (so `Protect` finds field `protect`
+ * instead of silently treating it as missing).
+ */
+function timerFilterFieldValue(record, field) {
+  if (!record) return "";
+  let key = field;
+  if (!Object.prototype.hasOwnProperty.call(record, field)) {
+    const lower = String(field).toLowerCase();
+    key = Object.keys(record).find((k) => k.toLowerCase() === lower);
+    if (key === undefined) return "";
+  }
+  const v = record[key];
+  if (v == null) return "";
+  const str = Array.isArray(v) ? v.map((x) => (x == null ? "" : String(x))).join(",") : String(v);
+  return str.trim().toLowerCase();
+}
+
+/** True when the record satisfies all timer filter conditions (empty list = always true). */
+function recordMatchesTimerEntryFilter(record, conditions) {
+  if (!Array.isArray(conditions) || conditions.length === 0) return true;
+  for (const c of conditions) {
+    const equal = timerFilterFieldValue(record, c.field) === c.value.toLowerCase();
+    if (c.op === "=" ? !equal : equal) return false;
+  }
+  return true;
+}
+
+/**
  * Run a flow on each entry id sequentially. Per-entry failures are counted separately;
  * the returned summary is always ok unless the caller treats failed > 0 as partial.
+ * Optional `entryFilter(record)` skips records returning false (counted in `filteredOut`).
  */
 async function runFlowOnProfileEntryIds({
   profileId,
@@ -3366,14 +3506,16 @@ async function runFlowOnProfileEntryIds({
   delayBetweenMs = 0,
   skipRefreshSteps = false,
   maxErrorsReturned = 5,
+  entryFilter = null,
 }) {
   const formDoc = await loadDefaultEntryFormForProfile(db, profileDoc);
   let ran = 0;
   let failed = 0;
+  let filteredOut = 0;
+  let attempted = 0;
   const errors = [];
   for (let i = 0; i < entryIds.length; i++) {
     const entryId = entryIds[i];
-    if (i > 0 && delayBetweenMs > 0) await delay(delayBetweenMs);
     try {
       const record = await db.get(entryId);
       if (!record || record.type !== "elenko_record" || record.profileId !== profileId) {
@@ -3386,6 +3528,13 @@ async function runFlowOnProfileEntryIds({
       if (encAccess && encAccess.profileKey) {
         decryptRecordFieldsInPlace(record, profileDoc, encAccess.profileKey, formDoc);
       }
+      if (typeof entryFilter === "function" && !entryFilter(record)) {
+        filteredOut++;
+        continue;
+      }
+      // Delay only between entries that actually run the flow (filtered-out entries cost no wait).
+      if (attempted > 0 && delayBetweenMs > 0) await delay(delayBetweenMs);
+      attempted++;
       const context = {
         profileId,
         entryId,
@@ -3394,6 +3543,8 @@ async function runFlowOnProfileEntryIds({
         param: param != null ? String(param) : "",
         req,
         skipRefreshSteps,
+        // Profile-wide steps (e.g. purgeOld) must honour the same filter as the per-entry loop.
+        entryFilter: typeof entryFilter === "function" ? entryFilter : null,
       };
       await runPipeline(context, flowDoc);
       ran++;
@@ -3405,7 +3556,7 @@ async function runFlowOnProfileEntryIds({
     }
   }
   if (ran > 0) clearProfileListCache(profileId);
-  return { ran, failed, requested: entryIds.length, errors };
+  return { ran, failed, filteredOut, requested: entryIds.length, errors };
 }
 
 function formatTimerBulkRunResult(summary) {
@@ -3414,9 +3565,11 @@ function formatTimerBulkRunResult(summary) {
   if (summary.error) return String(summary.error);
   const ran = typeof summary.ran === "number" ? summary.ran : 0;
   const failed = typeof summary.failed === "number" ? summary.failed : 0;
+  const filteredOut = typeof summary.filteredOut === "number" ? summary.filteredOut : 0;
   if (summary.requested === 0) return "No entries in database";
-  if (failed === 0) return `${ran} succeeded`;
-  return `${ran} succeeded, ${failed} failed`;
+  const filterNote = filteredOut > 0 ? `, ${filteredOut} skipped by filter` : "";
+  if (failed === 0) return `${ran} succeeded${filterNote}`;
+  return `${ran} succeeded, ${failed} failed${filterNote}`;
 }
 
 async function persistTimerLastRun(timerId, lastRunIso, lastRunResult) {
@@ -5131,7 +5284,13 @@ async function runPipeline(context, flowDoc) {
         });
         continue;
       }
-      const purgeRes = await purgeOldEntriesInProfile(db, profileIdFlow, parsed, i);
+      const purgeRes = await purgeOldEntriesInProfile(
+        db,
+        profileIdFlow,
+        parsed,
+        i,
+        typeof context.entryFilter === "function" ? context.entryFilter : null
+      );
       context.dataset = {
         ...(context.dataset || {}),
         _lastPurgeDeleted: purgeRes.deleted,
@@ -8045,7 +8204,7 @@ function syncTimersFromDbSoon(reason) {
   syncTimersFromDb().catch((e) => console.error("syncTimersFromDb (" + reason + "):", e));
 }
 
-async function runTimerBulkFlowJob(timerId, timerDoc, flowDoc, profileDoc, param, firedAt) {
+async function runTimerBulkFlowJob(timerId, timerDoc, flowDoc, profileDoc, param, firedAt, filterConditions = []) {
   const profileId = profileDoc._id;
   const lastRunIso = firedAt || new Date().toISOString();
   try {
@@ -8083,6 +8242,10 @@ async function runTimerBulkFlowJob(timerId, timerDoc, flowDoc, profileDoc, param
       delayBetweenMs: TIMER_BULK_RUN_DELAY_MS,
       skipRefreshSteps: true,
       maxErrorsReturned: 100,
+      entryFilter:
+        filterConditions && filterConditions.length > 0
+          ? (record) => recordMatchesTimerEntryFilter(record, filterConditions)
+          : null,
     });
 
     await persistTimerLastRun(timerId, lastRunIso, summary);
@@ -8162,6 +8325,17 @@ async function handleTimerFireMessage(msg) {
   const param = timerDoc.param != null ? String(timerDoc.param).trim() : "";
   const firedAt = new Date().toISOString();
 
+  // Param is an entry filter (e.g. Protect!=true). Invalid syntax: do not run at all (fail safe).
+  let filterConditions;
+  try {
+    filterConditions = parseTimerEntryFilter(param);
+  } catch (filterErr) {
+    const errText = `Invalid Param filter: ${filterErr.message}`;
+    sendFlowMessage("timer.error", { timerId, error: errText, param });
+    await persistTimerLastRun(timerId, firedAt, errText);
+    return;
+  }
+
   if (!entryIdRaw) {
     sendFlowMessage("timer.fire", {
       timerId,
@@ -8183,7 +8357,7 @@ async function handleTimerFireMessage(msg) {
       return;
     }
     timerBulkRunLocks.add(timerId);
-    runTimerBulkFlowJob(timerId, timerDoc, flowDoc, profileDoc, param, firedAt).catch((e) => {
+    runTimerBulkFlowJob(timerId, timerDoc, flowDoc, profileDoc, param, firedAt, filterConditions).catch((e) => {
       console.error("runTimerBulkFlowJob:", e);
       timerBulkRunLocks.delete(timerId);
     });
@@ -8201,6 +8375,12 @@ async function handleTimerFireMessage(msg) {
       sendFlowMessage("timer.error", { timerId, error: "Entry not found or wrong profile", entryId: entryIdRaw });
       return;
     }
+  }
+
+  if (!recordMatchesTimerEntryFilter(record, filterConditions)) {
+    sendFlowMessage("timer.skipped", { timerId, entryId: entryIdRaw, reason: `Entry does not match filter: ${param}` });
+    await persistTimerLastRun(timerId, firedAt, "Skipped by filter (single entry)");
+    return;
   }
 
   sendFlowMessage("timer.fire", {
@@ -8222,6 +8402,8 @@ async function handleTimerFireMessage(msg) {
     param,
     suppressPipelineCreate: false,
     suppressPipelineEntryWrites: false,
+    entryFilter:
+      filterConditions.length > 0 ? (rec) => recordMatchesTimerEntryFilter(rec, filterConditions) : null,
   };
 
   try {
@@ -13377,6 +13559,11 @@ app.post("/api/timers", requireAdmin, async (req, res) => {
     if (!Number.isFinite(parseTimerLocalDateTimeMs(fields.startDate, fields.startTime))) {
       return res.status(400).json({ error: "Invalid start date or time (use YYYY-MM-DD and HH:mm)." });
     }
+    try {
+      parseTimerEntryFilter(fields.param);
+    } catch (filterErr) {
+      return res.status(400).json({ error: `Invalid Param filter: ${filterErr.message} (e.g. Protect!=true).` });
+    }
     const doc = {
       type: "elenko_timer",
       name: fields.name,
@@ -13414,6 +13601,11 @@ app.put("/api/timers/:id", requireAdmin, async (req, res) => {
     if (!fields.profileId) return res.status(400).json({ error: "Elenko database (profile) is required." });
     if (!Number.isFinite(parseTimerLocalDateTimeMs(fields.startDate, fields.startTime))) {
       return res.status(400).json({ error: "Invalid start date or time (use YYYY-MM-DD and HH:mm)." });
+    }
+    try {
+      parseTimerEntryFilter(fields.param);
+    } catch (filterErr) {
+      return res.status(400).json({ error: `Invalid Param filter: ${filterErr.message} (e.g. Protect!=true).` });
     }
     existing.name = fields.name;
     existing.description = fields.description;
@@ -14763,8 +14955,13 @@ app.put("/api/profiles/:id/entries/:entryId", requireEditor, async (req, res) =>
         if (loaded && loaded.type === "elenko_entry_form") formDoc = loaded;
       } catch (_) {}
     }
+    // Only fields present in the request are changed. The edit page sends exactly the fields on
+    // its entry form (empty string when cleared); profile fields not on that form must be kept,
+    // otherwise saving would blank them (e.g. a primary-key field -> duplicate-key errors).
+    const sentField = (fn) => Object.prototype.hasOwnProperty.call(values, fn);
     const attachmentBackedFields = getAttachmentBackedFieldNames(doc, formDoc);
     for (const fn of attachmentBackedFields) {
+      if (!sentField(fn)) continue;
       const newVal = values[fn] != null ? String(values[fn]).trim() : "";
       const oldVal = record[fn] != null ? String(record[fn]).trim() : "";
       if (newVal === "" && oldVal && record._attachments && record._attachments[oldVal]) {
@@ -14779,7 +14976,13 @@ app.put("/api/profiles/:id/entries/:entryId", requireEditor, async (req, res) =>
     }
     const formFieldNames = getFieldNamesFromFormLayout(formDoc);
     const fieldNames = [...new Set([...profileFieldNames, ...formFieldNames])];
+    // Kept (unsent) fields are still stored encrypted; decrypt so the primary key is computed from
+    // plain values and they are not encrypted twice by encryptRecordFieldsForStorage below.
+    if (encAccess.profileKey) {
+      decryptRecordFieldsInPlace(record, doc, encAccess.profileKey, formDoc);
+    }
     for (const fn of fieldNames) {
+      if (!sentField(fn)) continue;
       record[fn] = values[fn] != null ? String(values[fn]).trim() : "";
     }
     /** Manual edit save replaces repeat rows; do not keep append-flow draft pointer. */
@@ -16294,6 +16497,10 @@ async function renderViewEntryPage(doc, record, role, formDoc, returnQuery) {
     if (o.fieldType === "repeat") {
       return formatRepeatFieldHtml(value, o);
     }
+    if (o.fieldType === "boolean") {
+      const on = isBooleanFieldTrue(value);
+      return `<input type="checkbox" class="entry-boolean-view" disabled${on ? " checked" : ""} aria-label="${escapeHtml(o.fieldName || "")}: ${on ? "true" : "false"}">`;
+    }
     if (isProfileRepeatField(doc, o.fieldName) || isProfileRepeatScalarJson(value)) {
       return escapeHtml(summarizeProfileRepeatScalarForList(value));
     }
@@ -17021,6 +17228,10 @@ function renderEditEntryPage(doc, record, formDoc, returnQuery, formChoices = []
     if (o.fieldType === "repeat") {
       return buildRepeatEditControlHtml(o, value);
     }
+    if (o.fieldType === "boolean") {
+      // Saved as "true" / "false" by the edit page submit handler (checkbox -> checked state).
+      return `<input type="checkbox" class="entry-field entry-field-boolean" name="${escapedName}" value="true"${isBooleanFieldTrue(value) ? " checked" : ""} aria-label="${escapedName}">`;
+    }
     return `<textarea class="entry-field entry-field-textarea" name="${escapedName}" placeholder="${escapedName}" rows="3">${escapedValue}</textarea>`;
   }
 
@@ -17380,6 +17591,7 @@ function renderEditEntryPage(doc, record, formDoc, returnQuery, formChoices = []
     .entry-image-upload-status { font-size: 0.8rem; color: var(--entry-label, #8b949e); min-height: 1em; }
     input.entry-field, textarea.entry-field { width: 100%; min-width: 0; max-width: 100%; padding: 0.35rem 0.45rem; background: var(--entry-field-bg-edit, #161b22); color: var(--entry-text-edit, #e6edf3); border: 1px solid transparent; border-radius: 4px; font-size: 0.95rem; box-sizing: border-box; }
     input.entry-field:focus, textarea.entry-field:focus { outline: none; border-color: var(--entry-link, #58a6ff); }
+    input.entry-field.entry-field-boolean { width: auto; min-width: 0; padding: 0; margin: 0.35rem 0; transform: scale(1.3); transform-origin: left center; cursor: pointer; accent-color: var(--entry-link, #58a6ff); }
     textarea.entry-field-textarea { resize: vertical; min-height: 1.75rem; line-height: 1.25; white-space: pre-wrap; overflow-wrap: break-word; }
     .btn { display: inline-block; background: #238636; color: #fff; padding: 0.45rem 0.8rem; border-radius: 6px; border: none; cursor: pointer; font-size: 0.875rem; }
     .btn:hover { background: #2ea043; }
@@ -17721,6 +17933,11 @@ function renderEditEntryPage(doc, record, formDoc, returnQuery, formChoices = []
       form.querySelectorAll('.entry-repeat-wrap').forEach(function(wrap) { syncRepeatWrap(wrap); });
       orderedFieldNames.forEach((fn) => {
         const el = form.elements.namedItem(fn);
+        if (el && el.type === 'checkbox') {
+          // Boolean field type: always store an explicit "true" / "false".
+          data[fn] = el.checked ? 'true' : 'false';
+          return;
+        }
         const raw = el && typeof el.value === 'string' ? el.value : (el && el.value != null ? String(el.value) : '');
         data[fn] = raw.trim();
       });
@@ -19935,8 +20152,9 @@ function renderEditTimerPage(doc, err, appUi, flows, profiles) {
     <select id="profileId" name="profileId" required>${profileOpts}</select>
     <label for="entryId">Entry document ID (optional)</label>
     <input type="text" id="entryId" name="entryId" placeholder="Leave empty for timer-only dataset" value="${entryVal}">
-    <label for="param">Param (optional)</label>
-    <input type="text" id="param" name="param" placeholder="Passed to the flow context" value="${paramVal}">
+    <label for="param">Param (optional entry filter)</label>
+    <input type="text" id="param" name="param" placeholder="Entry filter, e.g. Protect!=true" value="${paramVal}">
+    <p class="sub" style="margin-top:0.25rem;">The flow runs only on entries matching the filter: <code>Field=value</code> (equal; <code>==</code> also works) or <code>Field!=value</code> / <code>Field&lt;&gt;value</code> (both mean not equal), combine with <code>&amp;&amp;</code>; quotes optional (<code>"Protect"!="true"</code>). Case-insensitive; a missing field counts as empty, so <code>Protect!=true</code> also matches entries without Protect. Empty = all entries.</p>
     <label for="startDate">Start date</label>
     <input type="date" id="startDate" name="startDate" required value="${startDateVal}">
     <label for="startTime">Start time</label>
@@ -22648,6 +22866,8 @@ function renderEntryFormCssHelpPage(appUi) {
       <tr><td><code>.static-label</code></td><td>Static label text only (use e.g. for font-size)</td></tr>
       <tr><td><code>.value</code></td><td>Field value container (view) or input wrapper</td></tr>
       <tr><td><code>input.entry-field</code></td><td>Text inputs (edit page only)</td></tr>
+      <tr><td><code>input.entry-field-boolean</code></td><td>Boolean tickbox (edit page; saved as "true" / "false")</td></tr>
+      <tr><td><code>input.entry-boolean-view</code></td><td>Boolean tickbox (view, read-only)</td></tr>
       <tr><td><code>table</code>, <code>td.value</code></td><td>Table layout: table and value cell</td></tr>
       <tr><td><code>tr.entry-label-row</code></td><td>Table row for static label</td></tr>
       <tr><td><code>.empty</code></td><td>Empty state message</td></tr>
@@ -22741,6 +22961,8 @@ function renderEntryFormPage(doc, rev, err, flows, queries, appUi) {
                 ? "chart"
                 : item.fieldType === "repeat"
                 ? "repeat"
+                : item.fieldType === "boolean"
+                ? "boolean"
                 : "text";
             const repeatModeVal = item.repeatMode === "stack" ? "stack" : "table";
             const repeatAddLabelVal =
@@ -22759,7 +22981,7 @@ function renderEntryFormPage(doc, rev, err, flows, queries, appUi) {
                 : "";
             const typeSelect =
               item.fieldName || isRepeatGroup
-                ? `<select class="fl-type"><option value="text"${fieldTypeVal === "text" ? " selected" : ""}>Text</option><option value="markdown"${fieldTypeVal === "markdown" ? " selected" : ""}>Markdown</option><option value="url"${fieldTypeVal === "url" ? " selected" : ""}>URL</option><option value="image"${fieldTypeVal === "image" ? " selected" : ""}>Image</option><option value="chart"${fieldTypeVal === "chart" ? " selected" : ""}>Chart</option><option value="repeat"${fieldTypeVal === "repeat" ? " selected" : ""}>Repeat group</option></select>${repeatConfigHtml}`
+                ? `<select class="fl-type"><option value="text"${fieldTypeVal === "text" ? " selected" : ""}>Text</option><option value="markdown"${fieldTypeVal === "markdown" ? " selected" : ""}>Markdown</option><option value="url"${fieldTypeVal === "url" ? " selected" : ""}>URL</option><option value="image"${fieldTypeVal === "image" ? " selected" : ""}>Image</option><option value="chart"${fieldTypeVal === "chart" ? " selected" : ""}>Chart</option><option value="boolean"${fieldTypeVal === "boolean" ? " selected" : ""}>Boolean (tickbox)</option><option value="repeat"${fieldTypeVal === "repeat" ? " selected" : ""}>Repeat group</option></select>${repeatConfigHtml}`
                 : "<span class=\"sub\">—</span>";
             return `
         <tr class="field-layout-row">
@@ -23062,6 +23284,8 @@ function renderEntryFormPage(doc, rev, err, flows, queries, appUi) {
           ? "chart"
           : fieldType === "repeat"
           ? "repeat"
+          : fieldType === "boolean"
+          ? "boolean"
           : "text";
       tr.innerHTML =
         '<td><input type="text" class="fl-field" placeholder="Field name or label id" value="' +
@@ -23078,7 +23302,9 @@ function renderEntryFormPage(doc, rev, err, flows, queries, appUi) {
         (typeVal === "image" ? " selected" : "") +
         '>Image</option><option value="chart"' +
         (typeVal === "chart" ? " selected" : "") +
-        '>Chart</option><option value="repeat"' +
+        '>Chart</option><option value="boolean"' +
+        (typeVal === "boolean" ? " selected" : "") +
+        '>Boolean (tickbox)</option><option value="repeat"' +
         (typeVal === "repeat" ? " selected" : "") +
         '>Repeat group</option></select>' +
         repeatConfigPanelHtml({ visible: typeVal === "repeat", fieldName: fieldName || "" }) +
@@ -23292,7 +23518,8 @@ function renderEntryFormPage(doc, rev, err, flows, queries, appUi) {
             typeRaw === "markdown" ||
             typeRaw === "url" ||
             typeRaw === "image" ||
-            typeRaw === "chart"
+            typeRaw === "chart" ||
+            typeRaw === "boolean"
               ? typeRaw
               : "text";
         }
